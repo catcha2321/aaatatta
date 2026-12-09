@@ -83,12 +83,11 @@ mods\Multiplay.asi       (built from this repository)
 mods\Multiplay\          (the data files + online.ini template)
 ```
 
-Copy `bin` into your larp folder as-is. Copy `mods\ViceHook.dll` and `mods\Multiplay.asi`
-into `larp\mods\`. Then copy the artifact's `mods\Multiplay\` folder into `larp\mods\` and
-**rename it to `Kerosene`** — internally the mod still uses the base mod's data-folder name
-(`util::dataDir()` returns `mods\Kerosene\`), and its settings, model lists and `online.ini`
-all live there. This is a compatibility detail of the base code, kept on purpose; only the
-folder name is affected.
+Copy the artifact's `bin` and `mods` folders into your larp folder as-is — no renaming
+anywhere. The mod's data folder is `mods\Multiplay\` (`util::dataDir()` returns exactly
+that), and its settings, model lists and `online.ini` all live there. If you installed an
+earlier MVP build whose data lived in `mods\Kerosene\`, the mod moves that folder to
+`mods\Multiplay\` on first start, so your settings and `online.ini` carry over.
 
 Final layout inside the larp folder:
 
@@ -96,7 +95,7 @@ Final layout inside the larp folder:
 bin\xinput1_4.dll
 mods\ViceHook.dll
 mods\Multiplay.asi
-mods\Kerosene\           (data files; online.ini is created/updated here by the menu)
+mods\Multiplay\           (data files; online.ini is created/updated here by the menu)
 ```
 
 Start the game as usual (`series-x.cmd`). Press **F5** for the menu.
@@ -129,7 +128,7 @@ Start the game as usual (`series-x.cmd`). Press **F5** for the menu.
 
 ## online.ini
 
-Live copy: `larp\mods\Kerosene\online.ini` (a template also sits at the repository root and
+Live copy: `larp\mods\Multiplay\online.ini` (a template also sits at the repository root and
 in the artifact). Keys:
 
 | Key | Meaning | Default |

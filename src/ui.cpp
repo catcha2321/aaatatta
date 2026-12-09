@@ -814,7 +814,7 @@ int logoTex() {
         const float pw = be32(16), ph = be32(20);  // PNG IHDR
         if (pw > 0.f && ph > 0.f) g_logoAspect = pw / ph;
         else g_logo = -1;
-        util::log(g_logo >= 0 ? "banner.png loaded" : "Kerosene\\banner.png not found: drawing the wordmark");
+        util::log(g_logo >= 0 ? "banner.png loaded" : "Multiplay\\banner.png not found: drawing the wordmark");
     }
     return g_logo;
 }
@@ -863,7 +863,7 @@ bool ready() {
         }
     }
     if (glyphs >= 90) g_state = 1;
-    else util::log("Kerosene\\pricedown\\ letters missing: headings use the overlay font");
+    else util::log("Multiplay\\pricedown\\ letters missing: headings use the overlay font");
     return g_state > 0;
 }
 

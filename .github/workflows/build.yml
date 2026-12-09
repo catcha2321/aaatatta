@@ -53,9 +53,9 @@ jobs:
           Copy-Item $loader.FullName "$stage/bin/xinput1_4.dll"
           Copy-Item $hook.FullName "$stage/mods/ViceHook.dll"
           Copy-Item build/Multiplay.asi "$stage/mods/Multiplay.asi"
-          # The data folder keeps the base mod's runtime name "Kerosene" (util::dataDir);
-          # inside the artifact it ships as mods/Multiplay/ and is renamed on install -
-          # see README.md. online.ini's live copy also lives in that folder.
+          # The data folder's runtime name is "Multiplay" (util::dataDir returns
+          # mods\Multiplay\), which is exactly how it is staged here: no rename on
+          # install. online.ini's live copy also lives in that folder.
           Copy-Item -Recurse data/* "$stage/mods/Multiplay/"
           Copy-Item online.ini "$stage/mods/Multiplay/online.ini"
           Copy-Item README.md "$stage/README.md"
