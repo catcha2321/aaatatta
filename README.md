@@ -145,7 +145,7 @@ in the artifact). Keys:
 | `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game | `1` |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
-| `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the synced position every frame; use if Hybrid drifts) | `0` |
+| `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the interpolated position every frame; no walking animation, but the position itself glides at the peer's real speed) | `1` (Direct Lerp, since 0.1.3) |
 
 ## Notes / known limits of the MVP
 
@@ -160,8 +160,16 @@ in the artifact). Keys:
   snap, optional Direct Lerp mode, sync debug in the Status row). 0.1.2 fixes the remote
   player vanishing (per-tick survival watch + auto-respawn, 180 m / 200 m spawn-range
   gating with a blip-only mode beyond it, and a fallback model when the peer's model
-  fails to load, plus a RemotePed debug row). Both still need a two-machine re-check;
-  the CI-verified parts are the build and the net-layer loopback test.
+  fails to load, plus a RemotePed debug row). 0.1.3 fixes the stuttery, warp-like
+  movement and the ~1 m float-then-fall on every snap: all coordinate placement in the
+  online reproduction now uses `SET_ENTITY_COORDS_NO_OFFSET` (the old `SET_ENTITY_COORDS`
+  path added a feet-based offset to centre coordinates), snapshots extrapolate by
+  velocity (max 250 ms) instead of freezing at the newest sample, and Direct Lerp is
+  the default movement mode. All still need a two-machine re-check; the CI-verified
+  parts are the build and the net-layer loopback test.
+- Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
+  `move_mode=0` line (written by 0.1.2 or earlier), the new Direct Lerp default does
+  not apply - switch it in the menu (Online Co-op → Movement Mode) or delete that line.
 
 ## Credits and licence
 

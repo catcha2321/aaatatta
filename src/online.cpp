@@ -29,7 +29,7 @@ constexpr float kTaskMoveEpsilonM = 0.75f;  // go-to task: reissue at once when 
 constexpr float kTaskReissueMoveM = 0.25f;  // go-to task: otherwise reissue only when the target moved at least this far ...
 constexpr double kTaskReissueMinSec = 0.2;  // ... and at least this long passed since the last issue (was: 0.4 s spacing / 0.4 m axis move in 0.1.0)
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
-constexpr double kDeadReckonMaxSec = 0.250; // vehicle: max extrapolation past the last snapshot
+constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
 constexpr double kWarnAfterSec = 5.0;       // no packet for this long: warn
 constexpr double kTimeoutSec = 10.0;        // no packet for this long: auto disconnect
@@ -53,7 +53,7 @@ struct Settings {
     int joinPort = 27450;
     bool remoteInvincible = true;
     int interpDelayMs = 100;
-    int moveMode = 0;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode)
+    int moveMode = 1;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode); Direct is the default since 0.1.3 (Hybrid stuttered on real hardware)
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -69,7 +69,7 @@ void loadCfg() {
         g_cfg.joinPort = ini.geti("join_port", g_cfg.joinPort);
         g_cfg.remoteInvincible = ini.geti("remote_invincible", 1) != 0;
         g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
-        g_cfg.moveMode = ini.geti("move_mode", 0) != 0 ? 1 : 0;
+        g_cfg.moveMode = ini.geti("move_mode", 1) != 0 ? 1 : 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -595,14 +595,24 @@ void killSlowVel(netproto::Snapshot* s) {
 // ---- receiving: interpolation ------------------------------------------------------------------
 // The position/rotation to show at local time `now`: interpolate between the two newest
 // snapshots at (now - interp delay); past the newest one, extrapolate by its velocity for
-// at most kDeadReckonMaxSec (used by the vehicle path).
+// at most kDeadReckonMaxSec (foot and vehicle alike, 0.1.3). Returning the newest sample
+// verbatim past its timestamp made the reproduced player advance in steps whenever a
+// packet arrived late (field report: stuttery, frame-by-frame movement).
 bool sampleRemote(double now, netproto::Snapshot* out, float* alpha) {
     if (!g_snapLast.valid) return false;
     const double delay = std::max(0, g_cfg.interpDelayMs) / 1000.0;
     const double t = now - delay;
     if (!g_snapPrev.valid || t >= g_snapLast.at) {
         *out = g_snapLast.s;
-        killSlowVel(out);
+        killSlowVel(out);  // a (nearly) stopped peer extrapolates with zero velocity
+        if (g_snapPrev.valid && t > g_snapLast.at) {
+            double extra = t - g_snapLast.at;
+            if (extra > kDeadReckonMaxSec) extra = kDeadReckonMaxSec;
+            for (int i = 0; i < 3; ++i) {
+                out->pos[i] += out->vel[i] * float(extra);
+                out->vehPos[i] += out->vehVel[i] * float(extra);
+            }
+        }
         if (alpha) *alpha = 1.f;
         return true;
     }
@@ -739,7 +749,12 @@ void applyRemote(double now) {
             ENTITY::SET_ENTITY_ROTATION(toEntity(vh),
                                         game::vec(target.vehRot[0], target.vehRot[1], target.vehRot[2]), 2, TRUE);
             if (err > kVehSnapDistanceM) {
-                game::teleport(toEntity(vh), game::vec(target.vehPos[0], target.vehPos[1], target.vehPos[2]));
+                // NO_OFFSET, not game::teleport: SET_ENTITY_COORDS adds a feet-based
+                // offset, so a centre-coords Z from GET_ENTITY_COORDS landed ~1 m high
+                // and the vehicle dropped after every snap (0.1.3 field report).
+                ENTITY::SET_ENTITY_COORDS_NO_OFFSET(toEntity(vh),
+                                                    game::vec(target.vehPos[0], target.vehPos[1], target.vehPos[2]),
+                                                    FALSE, FALSE, FALSE, -1.0f);
             } else {
                 // Nudge towards the target with the snapshot velocity plus a correction.
                 Vector3 vel = game::vec(target.vehVel[0] + (target.vehPos[0] - vp.x) * 4.f,
@@ -764,9 +779,10 @@ void applyRemote(double now) {
     g_dbgErrM = errH;
     const float peerSpeed = horizSpeed(cur.vel);
 
-    // Direct Lerp mode (menu / move_mode=1): no tasks at all. The interpolated target
-    // is placed verbatim every frame, so nothing can accumulate or wander - the escape
-    // hatch for environments where the go-to task misbehaves.
+    // Direct Lerp mode (menu / move_mode=1, the default since 0.1.3): no tasks at all.
+    // The interpolated target is placed verbatim every frame, so nothing can accumulate
+    // or wander; the target itself glides at the peer's real speed, which is what keeps
+    // the walk/run feel - the ped just has no gait animation of its own.
     if (g_cfg.moveMode == 1) {
         if (!g_directCleared) {
             engine::ped::clearTasks(h, true);
@@ -775,6 +791,10 @@ void applyRemote(double now) {
         g_remoteStopped = false;
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                             FALSE, FALSE, FALSE, -1.0f);
+        // Zero the velocity every frame: the placement above is authoritative, and any
+        // gravity the game accumulated between frames would otherwise make the ped
+        // bob up and down around the synced height.
+        ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(0.f, 0.f, 0.f));
         smoothHeading(h, g_remote, cur.heading);
         g_syncState = SyncState::Direct;
         return;
@@ -784,7 +804,12 @@ void applyRemote(double now) {
     // Hybrid Task mode (Phase 1 report, section 5.4).
     if (errH > kSnapDistanceM) {
         engine::ped::clearTasks(h, true);
-        game::teleport(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]));
+        // NO_OFFSET, not game::teleport: SET_ENTITY_COORDS adds a feet-based offset, so
+        // a centre-coords Z from GET_ENTITY_COORDS landed ~1 m high and the ped fell
+        // after every snap - and the fall pushed the error back over the snap threshold,
+        // so snap -> float -> fall cycled forever (0.1.3 field report).
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
+                                            FALSE, FALSE, FALSE, -1.0f);
         engine::entity::setHeading(h, cur.heading);
         g_lastTaskAt = 0;
         g_remoteStopped = false;
@@ -1035,7 +1060,7 @@ int buildMenu() {
                              (unsigned long long)(ex ? g_remote.a : 0),
                              (unsigned long long)want, fb.c_str(), d, st);
         })
-        .list("Movement Mode", &g_cfg.moveMode, {"Hybrid Task", "Direct Lerp"}, "Hybrid Task lets the game walk the other player's character (natural animation, can drift). Direct Lerp places it on the synced position every frame (no drift, no walking animation). Saved as move_mode in online.ini.", [] {
+        .list("Movement Mode", &g_cfg.moveMode, {"Hybrid Task", "Direct Lerp"}, "Direct Lerp (default) places the other player's character on the interpolated position every frame (smooth, no walking animation). Hybrid Task lets the game walk it there instead (natural animation, can drift or stutter). Saved as move_mode in online.ini.", [] {
             saveCfg();
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
             g_remoteStopped = false;
