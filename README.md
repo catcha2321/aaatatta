@@ -212,7 +212,7 @@ in the artifact). Keys:
 |---|---|---|
 | `name` | Your player name, shown over your character on the other PC | `Player` |
 | `host_port` | UDP port used by **Host (Port)** | `27450` |
-| `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
+| `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `10.12.24.233` / `27450` |
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game. Effective invincibility is this OR PvP Mode off | `0` (since 0.1.5) |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
 | `move_mode` | `0`: Animated (Task) — the game walks/runs the reproduced player towards a predicted point (real gait; direct placement only corrects a drift of 1.5 m or more), `1`: Direct Lerp (placed on the interpolated position every frame; smooth and exact, but slides with no walking animation) | `0` (Animated, since 0.1.6) |

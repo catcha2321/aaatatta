@@ -67,7 +67,7 @@ constexpr float kTwoPi = 6.28318531f;
 struct Settings {
     std::string name = "Player";
     int hostPort = 27450;
-    std::string joinIp = "127.0.0.1";
+    std::string joinIp = "10.12.24.233";
     int joinPort = 27450;
     bool remoteInvincible = false;  // extra protection on top of PvP Mode; OFF by default since 0.1.5 (was on in 0.1.4 and earlier)
     int interpDelayMs = 100;
