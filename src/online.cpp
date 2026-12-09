@@ -33,8 +33,8 @@ constexpr double kHelloRetrySec = 0.5;      // client HELLO retransmit spacing (
 constexpr int kHelloMaxTries = 10;
 constexpr double kInterpDelaySecDefault = 0.100;  // receive-side interpolation delay
 
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr float kPi = 3.14159265f;
+constexpr float kTwoPi = 6.28318531f;
 
 // ---- settings (online.ini) ---------------------------------------------------------------
 struct Settings {
