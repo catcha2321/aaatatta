@@ -40,21 +40,21 @@ constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "
 //       is the later builds' - it is not part of this movement path.
 // 0.1.9 then adjusted *how the ped catches up* inside that frame, because with
 // the 0.1.0 snap distance (3 m) a running peer crossed the threshold over and
-// over and every correction was a visible warp. Now the hard snap is reserved
+// over and every correction was a visible warp. The hard snap is reserved
 // for real desync (stuck on geometry, a teleport, a respawn) at 5 m; inside
-// the 0.5-5 m band the ped closes the gap without warping: the task aims at a
-// point slightly ahead of the target (lead), its speed is boosted in
-// proportion to the error, and a gentle exponential soft-lerp (see below)
-// pulls the ped towards the target a little every frame - the task is never
-// cleared for it, so the gait does not break.
+// the band below it the ped closes the gap on its own feet: the task aims at
+// a point slightly ahead of the target (lead) and its speed is boosted in
+// proportion to the error. 0.1.9 also pulled the ped towards the target a
+// little every frame (an exponential soft-lerp placement); 0.1.10 removed
+// that again, because in the field the per-frame placement overwrote the
+// walk cycle and the ped went back to sliding around standing upright -
+// below the 5 m snap the position is now never written directly at all.
 constexpr float kFootSnapDistanceM = 5.0f;  // on foot: 3D error above this -> hard snap (was 3.0 up to 0.1.8, which a running peer crossed constantly; the snap itself is NO_OFFSET, see (1))
 constexpr double kTaskReissueSec = 0.4;     // min spacing between go-to task reissues (0.1.0 value)
 constexpr float kTaskLeadSec = 0.4f;        // 0.1.9: the walk task aims this far ahead of the interpolated target, along the peer's velocity
 constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped to this length (horizontal), so a fast peer cannot send the task far past itself
 constexpr float kTaskBoostPerMeter = 0.2f;  // 0.1.9: task speed boost per metre of horizontal error (factor = 1 + min(err, kFootSnapDistanceM) * this, so at most 2x)
 constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed never exceeds this
-constexpr float kSoftLerpMinErrM = 0.6f;    // 0.1.9: soft-lerp catch-up applies at/above this horizontal error (and below the hard snap)
-constexpr double kSoftLerpK = 4.0;          // 0.1.9: soft-lerp rate: alpha = 1 - exp(-k * dt) per frame, tasks untouched
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
@@ -174,7 +174,6 @@ int g_blip = 0;
 bool g_blipAttached = false;
 uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
 double g_lastTaskAt = 0;       // last Animated-mode walk task issue time (0 = none issued)
-double g_lastApplyAt = 0;      // last applyRemote() call time; the Animated soft-lerp's frame dt comes from this
 float g_lastTaskX = 0, g_lastTaskY = 0;
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
 bool g_directCleared = false;  // Direct Lerp mode: tasks were cleared once on entering the mode
@@ -612,10 +611,15 @@ void spawnRemotePed(const netproto::Snapshot& s) {
 // model to build the remote ped from. The key is never guessed - it is read at
 // runtime from a real NPC nearby (game::nearbyPeds excludes the local player and
 // player peds; our own reproduction and any ped already using the peer's model are
-// skipped, since reusing either would defeat the test). Scans are throttled to
-// once a second and stop once a key is cached. Until then the peer's own model is
-// used; the moment a key is acquired, a ped built from the peer's model is rebuilt
-// from the citizen model, so the toggle takes effect mid-session.
+// skipped, since reusing either would defeat the test). Only human peds count:
+// the 0.1.9 field test caught the scan picking up a bird (an a_c_* animal model),
+// so non-humans are filtered out with IS_PED_HUMAN (0.1.10) - which also means a
+// key is only ever cached after passing the human check, and the key itself is
+// a runtime-only value (never written to online.ini), so nothing stale can be
+// picked up from an older build. Scans are throttled to once a second and stop
+// once a key is cached. Until then the peer's own model is used; the moment a
+// key is acquired, a ped built from the peer's model is rebuilt from the citizen
+// model, so the toggle takes effect mid-session.
 void acquireGenericModel(double now) {
     if (!g_cfg.forceGenericModel || g_genericModelKey) return;
     if (now - g_lastGenericScanAt < 1.0) return;
@@ -623,6 +627,7 @@ void acquireGenericModel(double now) {
     const uint64_t peerKey = g_snapLast.valid ? g_snapLast.s.pedModelKey : 0;
     for (const Ped& p : game::nearbyPeds(60.f, 32)) {
         if (!game::exists(p) || p == g_remote) continue;
+        if (!PED::IS_PED_HUMAN(p)) continue;  // animals (a_c_* birds etc.) are not citizens
         const uint64_t k = game::modelOf(p);
         if (!k || k == peerKey) continue;
         g_genericModelKey = k;
@@ -998,14 +1003,6 @@ void updateRemoteLifecycle(double now) {
 
 // ---- receiving: apply to the reproduced entities ----------------------------------------------
 void applyRemote(double now) {
-    // Frame dt for the Animated mode's soft-lerp catch-up: seconds since the
-    // previous applyRemote() call, clamped to [0, 0.05] so a hitch (or the
-    // first call ever) cannot turn the gentle pull into a warp.
-    double frameDt = now - g_lastApplyAt;
-    if (frameDt < 0) frameDt = 0;
-    if (frameDt > 0.05) frameDt = 0.05;
-    g_lastApplyAt = now;
-
     netproto::Snapshot cur;
     if (!sampleRemote(now, &cur, nullptr)) return;
 
@@ -1158,10 +1155,11 @@ void applyRemote(double now) {
     g_directCleared = false;
 
     // Animated (Task) mode (menu / move_mode=0): the 0.1.0 on-foot hybrid, restored
-    // in 0.1.8 and given the warp-free catch-up in 0.1.9 (see the tuning-constants
-    // comment). Below the hard-snap threshold the ped walks/runs itself towards
-    // the target with TASK_GO_TO_COORD_ANY_MEANS, so the gait and the footwork
-    // are the game's own.
+    // in 0.1.8 and given the warp-free catch-up in 0.1.9 (led task target plus an
+    // error-based speed boost; the per-frame soft-lerp placement that 0.1.9 also
+    // had was removed again in 0.1.10 - see the tuning-constants comment). Below
+    // the hard-snap threshold the ped walks/runs itself towards the target with
+    // TASK_GO_TO_COORD_ANY_MEANS, so the gait and the footwork are the game's own.
     if (err > kFootSnapDistanceM) {
         engine::ped::clearTasks(h, true);
         // Difference (1): NO_OFFSET placement instead of game::teleport (which is
@@ -1193,31 +1191,17 @@ void applyRemote(double now) {
         return;
     }
     g_remoteStopped = false;
-    // 0.1.9 catch-up, part 1 - the soft lerp. In the 0.6-5 m band the ped is also
-    // pulled a little towards the target every frame, exponentially smoothed by
-    // the frame dt (alpha = 1 - exp(-k * dt)), so the error melts away instead
-    // of accumulating until a hard snap fires. NO_OFFSET, like every placement
-    // here, so Z never floats. The walk task is deliberately NOT cleared and
-    // the task bookkeeping is untouched: the gait keeps playing while the
-    // position quietly converges.
-    if (errH >= kSoftLerpMinErrM && errH < kFootSnapDistanceM) {
-        const float alpha = 1.f - std::exp(float(-kSoftLerpK * frameDt));
-        if (alpha > 0.f) {
-            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(
-                g_remote,
-                game::vec(myPos[0] + (cur.pos[0] - myPos[0]) * alpha,
-                          myPos[1] + (cur.pos[1] - myPos[1]) * alpha,
-                          myPos[2] + (cur.pos[2] - myPos[2]) * alpha),
-                FALSE, FALSE, FALSE, -1.0f);
-        }
-    }
     // Near: let the game walk/run there so the animation and footwork are its own.
+    // Below the 5 m hard snap the position is never written directly: 0.1.9's
+    // per-frame soft-lerp placement did exactly that and the game answered by
+    // dropping the walk cycle, so the ped slid around standing upright again
+    // (removed in 0.1.10). Catching up is left entirely to the task below.
     // The task call and its reissue rule are 0.1.0's (and the same call coop.cpp
-    // issues for its second player); 0.1.9 changes only what it aims at and how
+    // issues for its second player); 0.1.9 changed only what it aims at and how
     // fast: the target is led ahead of the interpolated position along the
-    // peer's velocity (part 2), and the move-state base speed is boosted in
-    // proportion to the horizontal error (part 3), so a ped that fell behind
-    // hurries back on its own feet instead of being warped.
+    // peer's velocity, and the move-state base speed is boosted in proportion
+    // to the horizontal error, so a ped that fell behind hurries back on its
+    // own feet instead of being warped.
     float taskPos[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
     {
         float lx = cur.vel[0] * kTaskLeadSec;
@@ -1552,7 +1536,7 @@ int buildMenu() {
                              (unsigned long long)(ex ? g_remote.a : 0),
                              (unsigned long long)want, fb.c_str(), d, st);
         })
-        .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards the synced position (the original 0.1.0 task hybrid, restored in 0.1.8); small errors are closed gently - a led task target, an error-based speed boost and a soft pull - and it only snaps directly at 5 m or more of drift. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
+        .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards the synced position (the original 0.1.0 task hybrid, restored in 0.1.8); small errors are closed by the walk task itself - a led task target and an error-based speed boost - and it only snaps directly at 5 m or more of drift. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
             g_remoteStopped = false;
