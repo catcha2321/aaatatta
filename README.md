@@ -33,7 +33,14 @@ traversal (use a LAN or a virtual LAN such as Tailscale), 3+ players, voice.
   mutex-guarded double buffer. Entity creation goes through the worker fiber (`jobs::post`).
 - Reproduction: the remote ped is a locally spawned ped (same setup as the base mod's local
   co-op Player 2: mission entity, same relationship group, law flags stripped, 400 HP,
-  events ignored, **invincible by default**). On foot it uses a **hybrid interpolation**:
+  events ignored, **invincible by default**). The ped is only kept within **180 m** of
+  you (removed past **200 m**, where its area may not be loaded and it would fall through
+  the ground; the map blip keeps following the peer's position meanwhile). A per-tick
+  watch respawns it if the game despawns it or it falls out of the world. If the peer's
+  model does not load within 2 s, the ped is built from **your own model** as a fallback
+  (the failed key is logged to `ViceHook.log` and not retried until the peer's model
+  changes). The menu's **RemotePed** row shows the ped's existence, handle, model key,
+  distance and spawn state for debugging. On foot it uses a **hybrid interpolation**:
   close range → the game walks it with `TASK_GO_TO_COORD_ANY_MEANS` (so the animation is the
   game's own); error > 3 m → teleport snap. Vehicles are placed by rotation + velocity with
   **dead reckoning** (extrapolation capped at 250 ms), snapping past 5 m of error. All
@@ -150,9 +157,11 @@ in the artifact). Keys:
   and works as in the base mod.
 - Two-machine gameplay was field-tested on 0.1.0 (connect + basic sync OK). 0.1.1 fixes
   the drift / never-stops issues found there (stop deadzone, slower task reissue, tighter
-  snap, optional Direct Lerp mode, sync debug in the Status row) and still needs a
-  two-machine re-check; the CI-verified parts are the build and the net-layer loopback
-  test.
+  snap, optional Direct Lerp mode, sync debug in the Status row). 0.1.2 fixes the remote
+  player vanishing (per-tick survival watch + auto-respawn, 180 m / 200 m spawn-range
+  gating with a blip-only mode beyond it, and a fallback model when the peer's model
+  fails to load, plus a RemotePed debug row). Both still need a two-machine re-check;
+  the CI-verified parts are the build and the net-layer loopback test.
 
 ## Credits and licence
 

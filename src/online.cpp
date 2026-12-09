@@ -36,6 +36,11 @@ constexpr double kTimeoutSec = 10.0;        // no packet for this long: auto dis
 constexpr double kHelloRetrySec = 0.5;      // client HELLO retransmit spacing (10 tries)
 constexpr int kHelloMaxTries = 10;
 constexpr double kInterpDelaySecDefault = 0.100;  // receive-side interpolation delay
+constexpr float kSpawnRangeM = 180.0f;      // create/keep the remote ped only within this distance of the local player
+constexpr float kDespawnRangeM = 200.0f;    // beyond this, drop the remote ped/vehicle (hysteresis vs kSpawnRangeM, so the boundary does not flap)
+constexpr float kLostBelowTargetM = 50.0f;  // ped exists but this far below the target Z -> it fell out of the world: treat as lost and respawn
+constexpr int kModelLoadTimeoutMs = 2000;   // REQUEST_MODEL wait before giving up / falling back (was 6000 in 0.1.1 and earlier)
+constexpr double kRespawnFreshSec = 2.0;    // auto-respawn only while the newest snapshot is at most this old
 
 constexpr float kPi = 3.14159265f;
 constexpr float kTwoPi = 6.28318531f;
@@ -115,6 +120,28 @@ double g_lastTaskAt = 0;       // last TASK_GO_TO_COORD_ANY_MEANS issue time
 float g_lastTaskX = 0, g_lastTaskY = 0;
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
 bool g_directCleared = false;  // Direct Lerp mode: tasks were cleared once on entering the mode
+uint64_t g_remoteBuiltForKey = 0;   // peer model key the current g_remote answers for (g_remoteModel is the model actually used; they differ when the fallback model was used)
+uint64_t g_failedModelKey = 0;      // peer model key known not to load here: spawn attempts go straight to the fallback model until the peer's key changes
+uint64_t g_spawnBlockedKey = 0;     // peer model key for which even the fallback failed: no spawn attempts at all until the peer's key changes
+bool g_remoteUsingFallback = false; // g_remote was built from the local player's model because the peer's key would not load
+bool g_remoteOutOfRange = false;    // peer is outside spawn range: no ped/vehicle is kept (blip only)
+
+// RemotePed debug state for the menu's RemotePed row, maintained by the lifecycle,
+// spawnRemotePed() and its worker job.
+enum class RemoteState { None, Spawning, Ok, Fallback, OutOfRange, Lost, ModelFailed };
+RemoteState g_remoteState = RemoteState::None;
+float g_dbgPeerDistM = 0;  // local player -> newest snapshot position (m)
+const char* remoteStateName() {
+    switch (g_remoteState) {
+    case RemoteState::Spawning: return "Spawning";
+    case RemoteState::Ok: return "Ok";
+    case RemoteState::Fallback: return "Fallback";
+    case RemoteState::OutOfRange: return "Out of range";
+    case RemoteState::Lost: return "Lost";
+    case RemoteState::ModelFailed: return "Model failed";
+    default: return "None";
+    }
+}
 
 // Debug values for the Status menu row, written by applyRemote()/pollNet() every tick.
 enum class SyncState { Idle, Walk, Snap, Direct, Vehicle };
@@ -215,13 +242,15 @@ void removeBlip() {
     g_blipAttached = false;
 }
 
-void deleteRemoteEntities() {
-    removeBlip();
+void deleteRemoteEntities(bool keepBlip = false) {
+    if (!keepBlip) removeBlip();
     Ped p = g_remote;
     Vehicle v = g_remoteVeh;
     g_remote = Ped{};
     g_remoteVeh = Vehicle{};
     g_remoteModel = 0;
+    g_remoteBuiltForKey = 0;
+    g_remoteUsingFallback = false;
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
     g_remoteWeapon = 0;
@@ -243,45 +272,124 @@ void deleteRemoteEntities() {
     }
 }
 
+// Delete just the reproduced ped (vehicle and blip stay). Used when the ped is judged
+// lost (fell out of the world): the lifecycle respawns it right after. The delete job is
+// queued before the spawn job, and jobs run FIFO on the worker fiber.
+void deleteRemotePedOnly() {
+    Ped p = g_remote;
+    g_remote = Ped{};
+    g_remoteModel = 0;
+    g_remoteBuiltForKey = 0;
+    g_remoteUsingFallback = false;
+    g_remoteWeapon = 0;
+    g_remoteStopped = false;
+    g_directCleared = false;
+    g_lastTaskAt = 0;
+    if (game::exists(p)) {
+        engine::entity::setInvincible(toHandle(p), false);
+        jobs::post("Online: removing lost remote player", [p]() mutable {
+            Ped x = p;
+            game::deleteEntity(x);
+        });
+    }
+}
+
 // Spawn (or respawn, when the model changed) the remote ped at the snapshot position.
 // Runs partly on the worker fiber: model load + create must wait for the game.
+//
+// Model fallback (0.1.2): if the peer's model key does not load within
+// kModelLoadTimeoutMs (or is not a ped), the key is logged to ViceHook.log, remembered
+// in g_failedModelKey, and the ped is built from the *local player's* model instead -
+// that model is guaranteed to exist in this game. While the key stays failed, later
+// (re)spawns go straight to the fallback. If the fallback itself fails, the key is
+// blocked in g_spawnBlockedKey so no tick ever retries it; both memories clear when
+// the peer's model key changes.
 void spawnRemotePed(const netproto::Snapshot& s) {
     if (g_remoteSpawnBusy || !s.pedModelKey) return;
-    if (game::exists(g_remote) && g_remoteModel == s.pedModelKey) return;
-    g_remoteSpawnBusy = true;
     const uint64_t key = s.pedModelKey;
+    if (g_failedModelKey && g_failedModelKey != key) g_failedModelKey = 0;  // peer moved on
+    if (g_spawnBlockedKey && g_spawnBlockedKey != key) g_spawnBlockedKey = 0;
+    if (g_spawnBlockedKey == key) {
+        g_remoteState = RemoteState::ModelFailed;
+        return;
+    }
+    if (game::exists(g_remote) && g_remoteBuiltForKey == key) return;
+    // Range gate: never spawn for a peer too far away - their area may not even be
+    // loaded here, so the ped would fall through the ground. The lifecycle in tick()
+    // spawns it once the peer is inside kSpawnRangeM.
+    Ped me = game::me();
+    const uint64_t fallbackKey = game::exists(me) ? game::modelOf(me) : 0;
+    if (game::exists(me)) {
+        const Vector3 mp = game::coords(me);
+        const float mpArr[3] = {mp.x, mp.y, mp.z};
+        if (dist3(mpArr, s.pos) > kSpawnRangeM) {
+            g_remoteState = RemoteState::OutOfRange;
+            return;
+        }
+    }
+    const bool knownBad = g_failedModelKey == key;
+    g_remoteSpawnBusy = true;
+    g_remoteState = RemoteState::Spawning;
     const Vector3 pos = game::vec(s.pos[0], s.pos[1], s.pos[2]);
     const float heading = s.heading;
     const bool replacing = game::exists(g_remote);
     Ped old = g_remote;
-    jobs::post("Online: remote player", [key, pos, heading, replacing, old]() mutable {
+    if (!jobs::post("Online: remote player", [key, fallbackKey, knownBad, pos, heading, replacing, old]() mutable {
         if (replacing && game::exists(old)) game::deleteEntity(old);
-        if (!game::loadModel(key, 6000) || !game::modelIsPed(key)) {
+        uint64_t useKey = key;
+        bool fallback = false;
+        if (knownBad) {
+            fallback = true;
+            useKey = fallbackKey;
+        } else if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsPed(key)) {
             game::releaseModel(key);
-            g_remoteSpawnBusy = false;
-            util::log("online: remote ped model 0x%016llX is not a ped this build can make",
-                      (unsigned long long)key);
-            return;
+            g_failedModelKey = key;
+            util::log("online: remote ped model 0x%016llX failed to load within %d ms (or is not a ped); falling back to the local player's model",
+                      (unsigned long long)key, kModelLoadTimeoutMs);
+            fallback = true;
+            useKey = fallbackKey;
+        }
+        if (fallback) {
+            if (!useKey || useKey == key || !game::loadModel(useKey, kModelLoadTimeoutMs) ||
+                !game::modelIsPed(useKey)) {
+                if (useKey && useKey != key) game::releaseModel(useKey);
+                g_spawnBlockedKey = key;
+                g_remoteState = RemoteState::ModelFailed;
+                g_remoteSpawnBusy = false;
+                util::log("online: fallback model 0x%016llX also failed for peer key 0x%016llX; not retrying until the peer's model changes",
+                          (unsigned long long)useKey, (unsigned long long)key);
+                return;
+            }
         }
         Ped p;
-        const bool ok = game::createPed(key, pos, heading, &p);
-        game::releaseModel(key);
+        const bool ok = game::createPed(useKey, pos, heading, &p);
+        game::releaseModel(useKey);
         g_remoteSpawnBusy = false;
         if (!ok || !game::exists(p)) {
-            util::log("online: could not create the remote ped (ViceHook.log)");
+            if (fallback) g_spawnBlockedKey = key;  // do not loop create attempts for this key
+            g_remoteState = RemoteState::Lost;
+            util::log("online: could not create the remote ped (model 0x%016llX%s)",
+                      (unsigned long long)useKey, fallback ? ", fallback" : "");
             return;
         }
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(p, TRUE, TRUE);
         setupRemotePed(p);
         g_remote = p;
-        g_remoteModel = key;
+        g_remoteModel = useKey;
+        g_remoteBuiltForKey = key;
+        g_remoteUsingFallback = fallback;
+        g_remoteState = fallback ? RemoteState::Fallback : RemoteState::Ok;
         g_remoteWeapon = 0;
         g_remoteStopped = false;
         g_directCleared = false;
         g_lastTaskAt = 0;
         removeBlip();  // re-attach to the new ped on the next tick
-        util::log("online: remote player spawned (model 0x%016llX)", (unsigned long long)key);
-    });
+        util::log("online: remote player spawned (model 0x%016llX%s)", (unsigned long long)useKey,
+                  fallback ? ", fallback for the peer's model" : "");
+    })) {
+        g_remoteSpawnBusy = false;  // job queue full: try again next tick
+        g_remoteState = RemoteState::None;
+    }
 }
 
 void spawnRemoteVehicle(const netproto::Snapshot& s) {
@@ -295,7 +403,7 @@ void spawnRemoteVehicle(const netproto::Snapshot& s) {
     const bool replacing = game::exists(old);
     jobs::post("Online: remote vehicle", [key, pos, heading, replacing, old]() mutable {
         if (replacing && game::exists(old)) game::deleteEntity(old);
-        if (!game::loadModel(key, 6000) || !game::modelIsVehicle(key)) {
+        if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsVehicle(key)) {
             game::releaseModel(key);
             g_remoteVehSpawnBusy = false;
             util::log("online: remote vehicle model 0x%016llX is not a vehicle this build can make",
@@ -345,6 +453,10 @@ void disconnect(bool notifyPeer, const char* why) {
     }
     net::stop();
     deleteRemoteEntities();
+    g_failedModelKey = 0;
+    g_spawnBlockedKey = 0;
+    g_remoteOutOfRange = false;
+    g_remoteState = RemoteState::None;
     g_state = State::Off;
     g_peerName.clear();
     g_snapPrev.valid = g_snapLast.valid = false;
@@ -519,13 +631,62 @@ bool sampleRemote(double now, netproto::Snapshot* out, float* alpha) {
     return true;
 }
 
+// ---- remote ped lifecycle: range gating + survival watch ------------------------------------
+// Runs every tick while connected, before applyRemote(). Decides whether the reproduced
+// ped (and vehicle) may exist at all, and respawns it when the game dropped it - the
+// field report behind this is the other player silently vanishing mid-session.
+// State transitions:
+//   peer beyond kDespawnRangeM -> entities deleted, state OutOfRange (blip only)
+//   peer inside kSpawnRangeM   -> ped must exist; missing or fallen -> (re)spawn
+//   between the two ranges     -> hysteresis: keep what exists, spawn nothing new
+void updateRemoteLifecycle(double now) {
+    if (!g_snapLast.valid) return;
+    Ped me = game::me();
+    if (!game::exists(me)) return;
+    const Vector3 mp = game::coords(me);
+    const float mpArr[3] = {mp.x, mp.y, mp.z};
+    const netproto::Snapshot& last = g_snapLast.s;
+    const float d = dist3(mpArr, last.pos);
+    g_dbgPeerDistM = d;
+
+    if (d > kDespawnRangeM) {
+        if (game::exists(g_remote) || game::exists(g_remoteVeh)) {
+            deleteRemoteEntities(true);  // keep the blip: it follows the snapshot position
+            util::log("online: peer out of range (%.0f m > %.0f m): removed the reproduced ped/vehicle",
+                      d, kDespawnRangeM);
+        }
+        g_remoteOutOfRange = true;
+        g_remoteState = RemoteState::OutOfRange;
+        return;
+    }
+    g_remoteOutOfRange = d > kSpawnRangeM;
+    if (g_remoteOutOfRange) return;  // hysteresis band
+
+    // Inside spawn range the ped must exist. Watch for the game despawning it, and for
+    // it falling out of the world (still "exists", but far below where the peer is).
+    if (game::exists(g_remote)) {
+        const Vector3 rp = game::coords(g_remote);
+        if (rp.z >= last.pos[2] - kLostBelowTargetM) return;  // alive and well
+        util::log("online: remote ped fell out of the world (z %.1f vs target %.1f): respawning",
+                  rp.z, last.pos[2]);
+        g_remoteState = RemoteState::Lost;
+        deleteRemotePedOnly();
+    }
+    // (Re)spawn - only on a fresh snapshot stream, so a silent peer is not respawned
+    // into a stale position (the 10 s timeout disconnects the session anyway).
+    if (!g_remoteSpawnBusy && now - g_snapLast.at <= kRespawnFreshSec)
+        spawnRemotePed(last);
+}
+
 // ---- receiving: apply to the reproduced entities ----------------------------------------------
 void applyRemote(double now) {
     netproto::Snapshot cur;
     if (!sampleRemote(now, &cur, nullptr)) return;
 
-    // Model first: a different model means a rebuild (worker fiber).
-    if (cur.pedModelKey && (!game::exists(g_remote) || g_remoteModel != cur.pedModelKey)) {
+    // Model first: a different model means a rebuild (worker fiber). The comparison is
+    // against the key the ped was built *for*: with the fallback model in use the ped's
+    // own model key differs from the peer's, and comparing that would rebuild every tick.
+    if (cur.pedModelKey && (!game::exists(g_remote) || g_remoteBuiltForKey != cur.pedModelKey)) {
         spawnRemotePed(cur);
         if (!game::exists(g_remote)) return;  // still spawning
     }
@@ -673,22 +834,43 @@ void applyRemote(double now) {
     g_syncState = SyncState::Walk;
 }
 
-// Blip + overhead name for the reproduced ped.
+// Blip + overhead name for the reproduced ped. While the peer is out of spawn range
+// there is no ped: the blip alone keeps following the newest snapshot position, so the
+// peer stays findable on the map (the overhead name needs a ped and is skipped then).
 void drawRemoteMarkers() {
-    if (!game::exists(g_remote)) return;
-    const engine::Handle h = toHandle(g_remote);
-    // Blip: attach once; if the game would not pin it, follow with moveTo each frame.
+    const bool havePed = game::exists(g_remote);
+    if (!havePed && !g_snapLast.valid) return;
     if (engine::blips::available()) {
-        if (!g_blip) {
-            g_blip = engine::blips::addAt(engine::entity::position(h), util::joaat("blip_style_friendly"));
-            if (g_blip) {
-                engine::blips::setIcon(g_blip, util::joaat("blip_npc"));
-                g_blipAttached = engine::blips::attach(g_blip, h);
+        if (havePed) {
+            const engine::Handle h = toHandle(g_remote);
+            // Blip: attach once; if the game would not pin it, follow with moveTo each frame.
+            if (!g_blip) {
+                g_blip = engine::blips::addAt(engine::entity::position(h), util::joaat("blip_style_friendly"));
+                if (g_blip) {
+                    engine::blips::setIcon(g_blip, util::joaat("blip_npc"));
+                    g_blipAttached = engine::blips::attach(g_blip, h);
+                }
+            } else if (!g_blipAttached || !engine::blips::exists(g_blip)) {
+                engine::blips::moveTo(g_blip, engine::entity::position(h));
             }
-        } else if (!g_blipAttached || !engine::blips::exists(g_blip)) {
-            engine::blips::moveTo(g_blip, engine::entity::position(h));
+        } else {
+            // No ped: a plain coordinate blip on the snapshot position. A blip that was
+            // attached to a now-deleted ped cannot be re-aimed with SET_BLIP_COORDS, so
+            // it is recreated as a coordinate blip.
+            const engine::Vec3 at{g_snapLast.s.pos[0], g_snapLast.s.pos[1], g_snapLast.s.pos[2]};
+            if (g_blip && (g_blipAttached || !engine::blips::exists(g_blip))) {
+                engine::blips::remove(g_blip);
+                g_blipAttached = false;
+            }
+            if (!g_blip) {
+                g_blip = engine::blips::addAt(at, util::joaat("blip_style_friendly"));
+                if (g_blip) engine::blips::setIcon(g_blip, util::joaat("blip_npc"));
+            } else {
+                engine::blips::moveTo(g_blip, at);
+            }
         }
     }
+    if (!havePed) return;
     // Overhead name (ViceHook overlay via ui::, projected like npc.cpp's marker).
     if (ui::hidden()) return;
     Vector3 head = game::coords(g_remote);
@@ -835,6 +1017,24 @@ int buildMenu() {
             default: return std::string("Off");
             }
         })
+        .info("RemotePed", "Debug for the other player's character in your game: whether it exists, its handle, the model key the peer asked for, its distance and its spawn state. If the other player vanishes, this row separates a network problem (Status stops updating) from a spawn problem (this row).", [] {
+            const bool ex = game::exists(g_remote);
+            const uint64_t want = g_snapLast.valid ? g_snapLast.s.pedModelKey : 0;
+            float d = g_dbgPeerDistM;
+            if (ex && game::exists(game::me()))
+                d = game::dist(game::coords(g_remote), game::coords(game::me()));
+            const char* st = remoteStateName();
+            if (ex && (g_remoteState == RemoteState::Spawning || g_remoteState == RemoteState::None ||
+                       g_remoteState == RemoteState::OutOfRange || g_remoteState == RemoteState::Lost))
+                st = g_remoteUsingFallback ? "Fallback" : "Ok";
+            std::string fb;
+            if (g_remoteUsingFallback && ex)
+                fb = util::fmt(" (fallback model 0x%016llX)", (unsigned long long)g_remoteModel);
+            return util::fmt("%s | handle %llu | model 0x%016llX%s | %.0f m | %s",
+                             ex ? "exists" : "missing",
+                             (unsigned long long)(ex ? g_remote.a : 0),
+                             (unsigned long long)want, fb.c_str(), d, st);
+        })
         .list("Movement Mode", &g_cfg.moveMode, {"Hybrid Task", "Direct Lerp"}, "Hybrid Task lets the game walk the other player's character (natural animation, can drift). Direct Lerp places it on the synced position every frame (no drift, no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
@@ -899,6 +1099,7 @@ void tick(double now) {
             net::sendPing(g_pingSentTick);
             g_lastPingSentAt = now;
         }
+        updateRemoteLifecycle(now);
         applyRemote(now);
         drawRemoteMarkers();
     }
