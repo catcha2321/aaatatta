@@ -7,6 +7,7 @@
 //   SNAPSHOT both ways with increasing sequence numbers,
 //   EVENT -> ACK (and no retransmit after the ACK),
 //   the protocol v3 fields (weather hash, combat flags, Damage EVENT),
+//   the riding flag + seat (0.2.0, still wire v3),
 //   PING -> PONG echo.
 // Exit code 0 = all checks passed, 1 = a check failed (printed to stdout).
 //
@@ -199,6 +200,46 @@ int main() {
         netproto::Snapshot got{};
         uint32_t gotSeq = 0;
         check(net::latestSnapshot(&got, &gotSeq) && gotSeq == 7, "stale SNAPSHOT seq is dropped");
+    }
+
+    // ---- SNAPSHOT riding flag (0.2.0: flag bit 7 + seat, wire-compatible v3) ----------------
+    {
+        // Client -> host: a passenger ride in the peer's vehicle must round-trip
+        // with its seat, so the driver side can seat the reproduced ped.
+        netproto::Snapshot s{};
+        s.pedModelKey = 42;
+        s.flags = netproto::kFlagInVehicle | netproto::kFlagRidingRemote;
+        s.seat = 2;
+        s.vehModelKey = 777;
+        net::sendSnapshot(s);
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool ok = false;
+        if (n == int(sizeof(netproto::Snapshot))) {
+            netproto::Snapshot got{};
+            std::memcpy(&got, buf, sizeof got);
+            ok = (got.flags & netproto::kFlagRidingRemote) && (got.flags & netproto::kFlagInVehicle) &&
+                 got.seat == 2 && got.vehModelKey == 777;
+        }
+        check(ok, "SNAPSHOT riding flag + seat (client -> host) survive the round trip");
+
+        // Host -> client: the same fields must land in the double buffer.
+        netproto::Snapshot rs{};
+        netproto::initHeader(rs.h, netproto::Type::Snapshot, 9, kSession);
+        rs.pedModelKey = 4242;
+        rs.flags = netproto::kFlagInVehicle | netproto::kFlagRidingRemote;
+        rs.seat = 0;
+        host.send(&rs, sizeof rs);
+        bool ok2 = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadline && !ok2) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && gotSeq == 9 &&
+                (got.flags & netproto::kFlagRidingRemote) && got.seat == 0)
+                ok2 = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(ok2, "SNAPSHOT riding flag + seat (host -> client) survive the round trip");
     }
 
     // ---- EVENT client -> host + ACK stops retransmits --------------------------------------

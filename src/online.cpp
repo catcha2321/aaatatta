@@ -8,8 +8,9 @@
 //
 // Deliberately NOT done in the MVP (Phase 1 report, sections 3.2 / 5.1): the local co-op
 // (coop.cpp) is not ticked and not linked from the menu, NPC and traffic sync, mission
-// sync, riding in the *local* player's vehicle as a passenger. (Attack motion and PvP
-// damage sync were added in 0.1.5 - see the PvP section below.)
+// sync. (Attack motion and PvP damage sync were added in 0.1.5 - see the PvP section
+// below. Riding in the other player's vehicle as a passenger was added in 0.2.0 - see
+// the passenger-sync sections below.)
 #include "kerosene.h"
 #include "net.h"
 
@@ -51,11 +52,24 @@ constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "
 // below the 5 m snap the position is now never written directly at all.
 constexpr float kFootSnapDistanceM = 5.0f;  // on foot: 3D error above this -> hard snap (was 3.0 up to 0.1.8, which a running peer crossed constantly; the snap itself is NO_OFFSET, see (1))
 constexpr double kTaskReissueSec = 0.4;     // min spacing between go-to task reissues (0.1.0 value)
-constexpr float kTaskLeadSec = 0.4f;        // 0.1.9: the walk task aims this far ahead of the interpolated target, along the peer's velocity
-constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped to this length (horizontal), so a fast peer cannot send the task far past itself
+constexpr float kTaskLeadSec = 0.4f;        // 0.1.9: the walk task aims this far ahead of the interpolated target, along the peer's velocity (low-speed / stopped case)
+constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped to this length (horizontal) in the low-speed case
+// 0.2.0 lead redesign: with the 0.1.9 lead (at most 2 m) a *moving* peer's ped kept
+// nearly reaching its task target, decelerating into it, falling behind again and
+// finally crossing the 5 m snap - arrive/decelerate/warp cycling. While the peer is
+// actually moving (walk/run/sprint above kTaskLeadMoveMinMps) the task therefore
+// aims much further ahead along the peer's velocity: lead = peer speed x
+// kTaskLeadMoveSec, clamped to kTaskLeadMoveMaxM, which puts the target roughly
+// 3-5 m ahead at running speed and keeps the ped at full pace instead of letting
+// it arrive. At low speed or stopped, the old short lead above applies.
+constexpr float kTaskLeadMoveSec = 1.0f;    // 0.2.0: lead time while the peer is moving (peer speed x this = lead distance)
+constexpr float kTaskLeadMoveMaxM = 5.0f;   // 0.2.0: the moving lead is clamped to this length (horizontal)
+constexpr float kTaskLeadMoveMinMps = 0.5f; // 0.2.0: peer horizontal speed at/above this counts as "moving" for the long lead
 constexpr float kTaskBoostPerMeter = 0.2f;  // 0.1.9: task speed boost per metre of horizontal error (factor = 1 + min(err, kFootSnapDistanceM) * this, so at most 2x)
 constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed never exceeds this
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
+constexpr double kRideEnterTimeoutSec = 10.0;  // passenger sync: a redirected TASK_ENTER_VEHICLE gets this long (its own timeout) before the direct-placement fallback
+constexpr double kRideEnterLostSec = 0.75;     // passenger sync: the game reporting "not entering" for this long cancels a redirected enter (the player walked away)
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
 constexpr double kWarnAfterSec = 5.0;       // no packet for this long: warn
@@ -170,6 +184,16 @@ Vehicle g_remoteVeh;
 uint64_t g_remoteVehModel = 0;
 bool g_remoteVehSpawnBusy = false;
 bool g_remoteInVeh = false;
+// Passenger sync (0.2.0). Driver side: the peer is riding in *my* vehicle and the
+// reproduced ped is seated in it (g_remoteRideSeat is the seat it sits in).
+bool g_remoteRidingMine = false;
+int g_remoteRideSeat = -2;
+// Passenger sync (0.2.0). Passenger side: an enter-vehicle control press on the
+// reproduced vehicle was redirected to a passenger seat (see updateLocalRideState).
+bool g_localEnterRedirect = false;
+int g_localEnterSeat = -2;
+double g_localEnterAt = 0;
+double g_localEnterLostAt = 0;  // first tick the game stopped reporting the enter (0 = still entering)
 int g_blip = 0;
 bool g_blipAttached = false;
 uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
@@ -212,7 +236,7 @@ const char* remoteStateName() {
 bool effectiveInvincible() { return g_cfg.remoteInvincible || !g_cfg.pvpMode; }
 
 // Debug values for the Status menu row, written by applyRemote()/pollNet() every tick.
-enum class SyncState { Idle, Walk, Snap, Direct, Vehicle, Attack };
+enum class SyncState { Idle, Walk, Snap, Direct, Vehicle, Attack, Riding };
 SyncState g_syncState = SyncState::Idle;
 float g_dbgErrM = 0;         // horizontal distance: reproduced ped vs interpolated target
 float g_dbgPeerSpeed = 0;    // peer's horizontal speed from the newest snapshot (m/s)
@@ -223,6 +247,7 @@ const char* syncStateName() {
     case SyncState::Direct: return "Direct";
     case SyncState::Vehicle: return "Vehicle";
     case SyncState::Attack: return "Attack";
+    case SyncState::Riding: return "Riding";
     default: return "Idle";
     }
 }
@@ -434,6 +459,10 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_lastGroupDriftStuck = false;
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
+    g_remoteRidingMine = false;
+    g_remoteRideSeat = -2;
+    g_localEnterRedirect = false;
+    g_localEnterSeat = -2;
     g_remoteWeapon = 0;
     g_remoteStopped = false;
     g_directCleared = false;
@@ -468,6 +497,8 @@ void deleteRemotePedOnly() {
     g_remoteUsingGeneric = false;
     g_lastGroupDriftSide = g_lastGroupDriftHome = 0;
     g_lastGroupDriftStuck = false;
+    g_remoteRidingMine = false;
+    g_remoteRideSeat = -2;
     g_remoteWeapon = 0;
     g_remoteStopped = false;
     g_directCleared = false;
@@ -594,6 +625,8 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_remoteStopped = false;
         g_directCleared = false;
         g_lastTaskAt = 0;
+        g_remoteRidingMine = false;
+        g_remoteRideSeat = -2;
         g_remoteLastHp = -1;  // fresh ped: HP tracking restarts from its full health
         g_attackActive = false;
         g_peerMeleeWas = false;
@@ -682,7 +715,19 @@ void dropRemoteVehicle() {
     g_remoteVeh = Vehicle{};
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
+    g_localEnterRedirect = false;
+    g_localEnterSeat = -2;
     if (game::exists(v)) {
+        // Passenger sync (0.2.0): the local player may be riding in this copy (they
+        // got in with the ordinary enter control). Start their exit before the
+        // delete job runs - deleting a vehicle with the player still inside is
+        // not a state worth testing.
+        Ped me = game::me();
+        if (game::exists(me)) {
+            const engine::Handle mh = toHandle(me);
+            if (engine::ped::inAnyVehicle(mh) && engine::ped::vehicleUsing(mh) == toHandle(v))
+                engine::ped::leaveVehicle(mh);
+        }
         jobs::post("Online: removing remote vehicle", [v]() mutable {
             Vehicle x = v;
             game::deleteEntity(x);
@@ -832,6 +877,14 @@ void buildAndSendSnapshot() {
         for (int i = -1; i < 7; ++i)
             if (engine::vehicle::pedInSeat(v, i) == h) { seat = i; break; }
         s.seat = int8_t(seat);
+        // Passenger sync (0.2.0): if the vehicle I am sitting in is the peer's
+        // reproduced vehicle, I am riding in *their* car, not driving one of my
+        // own - flag it, so the peer seats my reproduced ped in the vehicle they
+        // are driving instead of spawning a second copy of this car. The driver
+        // seat (-1) does not count: if I somehow ended up driving the
+        // reproduction, the snapshot stays an ordinary vehicle snapshot.
+        if (seat >= 0 && game::exists(g_remoteVeh) && v == toHandle(g_remoteVeh))
+            flags |= netproto::kFlagRidingRemote;
         s.vehModelKey = game::modelOf(ve);
         const Vector3 vp = game::coords(ve);
         s.vehPos[0] = vp.x; s.vehPos[1] = vp.y; s.vehPos[2] = vp.z;
@@ -892,6 +945,85 @@ void buildAndSendSnapshot() {
 void killSlowVel(netproto::Snapshot* s) {
     if (horizSpeed(s->vel) < kStopSpeedMps) { s->vel[0] = 0; s->vel[1] = 0; s->vel[2] = 0; }
     if (horizSpeed(s->vehVel) < kStopSpeedMps) { s->vehVel[0] = 0; s->vehVel[1] = 0; s->vehVel[2] = 0; }
+}
+
+// ---- passenger sync: the local side (0.2.0) ---------------------------------------------------
+// The local player gets into the *peer's* car with the ordinary enter-vehicle
+// control - no menu, no extra key. The vehicle they walk up to on this side is
+// the reproduced remote vehicle, whose driver's seat is taken by the reproduced
+// ped; left alone, the game's own enter would aim at that seat and pull the ped
+// out. So every tick we ask the game which vehicle the player is entering
+// (GET_VEHICLE_PED_IS_ENTERING - the same "corroborated" SDK entry whose sibling
+// GET_VEHICLE_PED_IS_USING the engine layer already calls with FALSE). If the
+// answer is the reproduced vehicle, the enter is stopped and re-issued as a
+// TASK_ENTER_VEHICLE at the first free passenger seat (the same call shape
+// coop.cpp uses for its second player). The seat count comes from the game
+// (GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS), never from a guess. If the re-issued
+// task has not got the player in by its own timeout, the player is placed into
+// the seat directly (SET_PED_INTO_VEHICLE via engine::ped::putInVehicle) - but
+// only while the game still reports the enter as ongoing, so a player who
+// changed their mind and walked away is never warped into the car.
+// Once the player sits in the reproduced vehicle, buildAndSendSnapshot flags
+// the ride (kFlagRidingRemote + seat); getting out is the game's own exit
+// control, after which the flag simply clears. Both directions work the same
+// way - either player can be the passenger.
+void updateLocalRideState(double now) {
+    Ped me = game::me();
+    if (!game::exists(me) || !game::exists(g_remoteVeh)) {
+        g_localEnterRedirect = false;
+        return;
+    }
+    const engine::Handle mh = toHandle(me);
+    if (engine::ped::inAnyVehicle(mh)) {
+        // Seated (in this vehicle or any other): nothing to redirect. The ride
+        // itself is detected from the seat scan in buildAndSendSnapshot.
+        g_localEnterRedirect = false;
+        return;
+    }
+    const Entity entering = PED::GET_VEHICLE_PED_IS_ENTERING(me, FALSE);
+    const bool enteringRemote = entering.valid() && entering == g_remoteVeh;
+    if (g_localEnterRedirect) {
+        if (!enteringRemote) {
+            // The game stopped reporting the enter: either a transient gap in
+            // the task or the player cancelled. Only a sustained gap cancels.
+            if (!g_localEnterLostAt) g_localEnterLostAt = now;
+            if (now - g_localEnterLostAt >= kRideEnterLostSec) {
+                g_localEnterRedirect = false;
+                g_localEnterLostAt = 0;
+            }
+            return;
+        }
+        g_localEnterLostAt = 0;
+        if (now - g_localEnterAt >= kRideEnterTimeoutSec) {
+            g_localEnterRedirect = false;
+            if (engine::ped::putInVehicle(mh, toHandle(g_remoteVeh), g_localEnterSeat))
+                util::log("online: passenger sync: the enter task did not finish in %.0f s; placed into seat %d directly",
+                          kRideEnterTimeoutSec, g_localEnterSeat);
+            else
+                util::log("online: passenger sync: the enter task did not finish and seat %d was no longer free; giving up",
+                          g_localEnterSeat);
+        }
+        return;
+    }
+    if (!enteringRemote) return;
+    // A fresh enter on the reproduced vehicle: pick the first free passenger
+    // seat (0, 1, 2, ... up to the vehicle's own passenger count).
+    const int maxPass = VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(g_remoteVeh);
+    int seat = -2;
+    for (int i = 0; i < maxPass && i < 8; ++i) {
+        if (VEHICLE::IS_VEHICLE_SEAT_FREE(g_remoteVeh, i)) { seat = i; break; }
+    }
+    if (seat < 0) {
+        util::log("online: passenger sync: no free passenger seat in the remote vehicle (max passengers %d)", maxPass);
+        return;
+    }
+    engine::ped::clearTasks(mh, true);
+    TASK::TASK_ENTER_VEHICLE(me, g_remoteVeh, 10000, seat, 2.0f, 1);
+    g_localEnterRedirect = true;
+    g_localEnterSeat = seat;
+    g_localEnterAt = now;
+    g_localEnterLostAt = 0;
+    util::log("online: passenger sync: enter on the remote vehicle redirected to passenger seat %d", seat);
 }
 
 // ---- receiving: interpolation ------------------------------------------------------------------
@@ -1026,7 +1158,66 @@ void applyRemote(double now) {
         });
     }
 
-    const bool inVeh = (cur.flags & netproto::kFlagInVehicle) != 0;
+    // ---- passenger sync: the driver side (0.2.0) -------------------------------------------
+    // The peer flagged that they are riding as a passenger in *their* copy of my
+    // vehicle (kFlagRidingRemote). The reproduced ped then belongs in the
+    // vehicle I am actually driving - never in a second copy of the car, which
+    // is what the ordinary vehicle path below would spawn. This state has
+    // priority over both the vehicle and the on-foot paths.
+    const bool ridingMine = (cur.flags & netproto::kFlagRidingRemote) != 0;
+    if (ridingMine) {
+        if (game::exists(g_remoteVeh)) dropRemoteVehicle();  // no second copy of the car
+        g_remoteInVeh = false;
+        Ped me = game::me();
+        bool seated = false;
+        if (game::exists(me)) {
+            const engine::Handle mh = toHandle(me);
+            const engine::Handle myVeh = engine::ped::vehicleUsing(mh);
+            if (myVeh.valid() && engine::ped::inAnyVehicle(mh)) {
+                const int seat = int(cur.seat);
+                if (g_remoteRidingMine && g_remoteRideSeat == seat &&
+                    engine::ped::vehicleUsing(h) == myVeh) {
+                    seated = true;  // already sitting where they belong
+                } else {
+                    engine::ped::clearTasks(h, true);
+                    if (engine::ped::putInVehicle(h, myVeh, seat)) {
+                        if (!g_remoteRidingMine || g_remoteRideSeat != seat)
+                            util::log("online: passenger sync: seated the remote player in my vehicle, seat %d", seat);
+                        g_remoteRidingMine = true;
+                        g_remoteRideSeat = seat;
+                        seated = true;
+                    } else if (g_remoteRidingMine) {
+                        util::log("online: passenger sync: seat %d in my vehicle is not free; back to on-foot sync", seat);
+                        g_remoteRidingMine = false;
+                        g_remoteRideSeat = -2;
+                    }
+                }
+            }
+        }
+        if (seated) {
+            g_syncState = SyncState::Riding;
+            g_dbgErrM = 0;
+            return;
+        }
+        // No seat for them here (I am not in a vehicle, or the seat is taken):
+        // fall through to the on-foot path - the vehicle path is suppressed for
+        // a riding snapshot below, so no duplicate car is spawned either.
+        if (g_remoteRidingMine) {
+            if (engine::ped::inAnyVehicle(h)) engine::ped::leaveVehicle(h);
+            g_remoteRidingMine = false;
+            g_remoteRideSeat = -2;
+            util::log("online: passenger sync: peer is riding but I have no vehicle to seat them in; on-foot fallback");
+        }
+    } else if (g_remoteRidingMine) {
+        // The peer got out (or their ride ended): take the reproduced ped out of
+        // my vehicle and return to the ordinary on-foot sync below.
+        if (engine::ped::inAnyVehicle(h)) engine::ped::leaveVehicle(h);
+        g_remoteRidingMine = false;
+        g_remoteRideSeat = -2;
+        util::log("online: passenger sync: peer left my vehicle; back to on-foot sync");
+    }
+
+    const bool inVeh = (cur.flags & netproto::kFlagInVehicle) != 0 && !ridingMine;
     if (inVeh) {
         // Vehicle path: make sure the reproduced vehicle exists, the ped sits in it,
         // and the vehicle (not the ped) is what we move.
@@ -1062,6 +1253,9 @@ void applyRemote(double now) {
             ENTITY::SET_ENTITY_ROTATION(toEntity(vh),
                                         game::vec(target.vehRot[0], target.vehRot[1], target.vehRot[2]), 2, TRUE);
             if (err > kVehSnapDistanceM) {
+                // Logged (0.2.0) so a field report can separate real desync from a
+                // threshold problem, same as the foot snap below.
+                util::log("online: vehicle snap: dist %.2f m (reason: hard snap >= %.1f m)", err, kVehSnapDistanceM);
                 // NO_OFFSET, not game::teleport: SET_ENTITY_COORDS adds a feet-based
                 // offset, so a centre-coords Z from GET_ENTITY_COORDS landed ~1 m high
                 // and the vehicle dropped after every snap (0.1.3 field report).
@@ -1161,6 +1355,14 @@ void applyRemote(double now) {
     // the hard-snap threshold the ped walks/runs itself towards the target with
     // TASK_GO_TO_COORD_ANY_MEANS, so the gait and the footwork are the game's own.
     if (err > kFootSnapDistanceM) {
+        // Every foot snap is logged with its distance and reason (0.2.0), so a
+        // field report can show whether warps still come from this branch at
+        // all, and at what error they fire. Audit note (0.2.0): this is the only
+        // snap left in the on-foot path - the only other NO_OFFSET writes in
+        // this file are the vehicle snap above (also >= 5 m) and Direct Lerp
+        // mode's per-frame placement, which is a different mode, not a snap.
+        util::log("online: foot snap: dist %.2f m (horiz %.2f m, reason: hard snap >= %.1f m, Animated mode)",
+                  err, errH, kFootSnapDistanceM);
         engine::ped::clearTasks(h, true);
         // Difference (1): NO_OFFSET placement instead of game::teleport (which is
         // SET_ENTITY_COORDS: a centre-coords Z landed ~1 m high and the ped fell
@@ -1201,20 +1403,36 @@ void applyRemote(double now) {
     // fast: the target is led ahead of the interpolated position along the
     // peer's velocity, and the move-state base speed is boosted in proportion
     // to the horizontal error, so a ped that fell behind hurries back on its
-    // own feet instead of being warped.
+    // own feet instead of being warped. 0.2.0 lengthened the lead while the
+    // peer is moving (see the lead block below): with the short lead the ped
+    // kept arriving at its target, decelerating and falling behind again. The
+    // boost is unchanged, so a sprinting peer (base 3.0) reaches the
+    // kTaskSpeedMaxMps cap once the error passes 2.5 m.
     float taskPos[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
     {
-        float lx = cur.vel[0] * kTaskLeadSec;
-        float ly = cur.vel[1] * kTaskLeadSec;
+        // Lead design (0.2.0, see the constants block): while the peer is moving,
+        // the target sits peer-speed x kTaskLeadMoveSec ahead (about 3-5 m at a
+        // run, clamped to kTaskLeadMoveMaxM), so the ped runs at full pace
+        // towards a point it never reaches instead of arriving, decelerating
+        // and falling behind until the next snap. At low speed / stopped, the
+        // short 0.1.9 lead (at most kTaskLeadMaxM) applies.
+        const bool peerMoving = peerSpeed >= kTaskLeadMoveMinMps &&
+                                (cur.moveState == netproto::kMoveWalk ||
+                                 cur.moveState == netproto::kMoveRun ||
+                                 cur.moveState == netproto::kMoveSprint);
+        const float leadSec = peerMoving ? kTaskLeadMoveSec : kTaskLeadSec;
+        const float leadMax = peerMoving ? kTaskLeadMoveMaxM : kTaskLeadMaxM;
+        float lx = cur.vel[0] * leadSec;
+        float ly = cur.vel[1] * leadSec;
         const float leadLen = std::sqrt(lx * lx + ly * ly);
-        if (leadLen > kTaskLeadMaxM) {
-            const float s = kTaskLeadMaxM / leadLen;
+        if (leadLen > leadMax) {
+            const float s = leadMax / leadLen;
             lx *= s;
             ly *= s;
         }
         taskPos[0] += lx;
         taskPos[1] += ly;
-        taskPos[2] += cur.vel[2] * kTaskLeadSec;
+        taskPos[2] += cur.vel[2] * leadSec;
     }
     const float baseSpeed = cur.moveState == netproto::kMoveSprint ? 3.0f
                             : cur.moveState == netproto::kMoveRun ? 2.0f
@@ -1570,7 +1788,7 @@ int buildMenu() {
         .toggle("Sync Weather", &g_cfg.syncWeather, "Client only: match the host's weather when you connect, and again whenever the host's weather changes. The host's weather is the authority. On by default.", [] {
             saveCfg();
         })
-        .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions).", [] { return std::string(); });
+        .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions). To ride in the other player's car, walk up to it and press the usual enter-vehicle control: you are seated in a free passenger seat automatically, and you ride along in their car on their screen too.", [] { return std::string(); });
     return id;
 }
 
@@ -1606,6 +1824,10 @@ void tick(double now) {
             g_warned = true;
             util::notify("Online: no packets from %s for 5 s...", g_peerName.c_str());
         }
+        // Passenger sync: watch for the local player entering the reproduced
+        // vehicle with the ordinary control (redirects the enter to a free
+        // passenger seat). Runs every tick, before the snapshot build below.
+        updateLocalRideState(now);
         // Outgoing snapshots at 20 Hz and a ping every second.
         if (now - g_lastSnapSentAt >= 1.0 / kSnapshotHz) {
             buildAndSendSnapshot();

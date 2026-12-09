@@ -9,7 +9,10 @@
 //   WELCOME: host -> client, sessionId + host name + host ped model key
 //   SNAPSHOT: both ways, 20 Hz, latest-only (older seq is dropped); carries the
 //             sender's game clock (v2) for host-authoritative time sync, and the
-//             sender's weather + combat state (v3)
+//             sender's weather + combat state (v3). The riding flag (0.2.0) uses
+//             flag bit 7, which was unused before, so the wire size and the
+//             version stay at v3: an older build ignores the bit and falls back
+//             to the pre-0.2.0 duplicate-vehicle behaviour for a riding peer.
 //   EVENT:   both ways, reliable: ACK + retransmit, at most 3 tries (see net.cpp)
 //   ACK:     acknowledges an EVENT seq
 //   PING:    carries the sender's tick counter; the peer echoes it back as PONG
@@ -55,6 +58,10 @@ constexpr uint8_t kFlagRagdoll = 1 << 3;
 constexpr uint8_t kFlagSwimming = 1 << 4;
 constexpr uint8_t kFlagClockValid = 1 << 5;  // Snapshot::clockSecOfDay holds the sender's game clock
 constexpr uint8_t kFlagWeatherValid = 1 << 6;  // Snapshot::weatherHash holds the sender's weather
+constexpr uint8_t kFlagRidingRemote = 1 << 7;  // sender is a passenger in the *peer's* reproduced vehicle:
+                                               // seat (Snapshot::seat) is their seat in it, and the receiver
+                                               // seats the reproduced ped in the vehicle they are driving
+                                               // themselves instead of spawning a second copy of the car
 
 // Snapshot::combatFlags (PvP attack state of the sender's own ped).
 constexpr uint8_t kCombatMelee = 1 << 0;     // IS_PED_IN_MELEE_COMBAT
