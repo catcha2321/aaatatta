@@ -1,0 +1,789 @@
+// Multiplay - Online Co-op (2 players over UDP/IP). See the Phase 1 report, section 5.
+//
+// Everything in this file runs on the UI script fiber (online::tick is called from the
+// frame loop in main.cpp), except entity *creation*, which must wait for the game and is
+// posted to the worker fiber with jobs::post - the same pattern coop.cpp uses for makeP2.
+// The net layer (net.cpp) owns the socket on its own thread and never calls a native;
+// this file only exchanges plain netproto structs with it.
+//
+// Deliberately NOT done in the MVP (Phase 1 report, sections 3.2 / 5.1): the local co-op
+// (coop.cpp) is not ticked and not linked from the menu, shooting / damage sync, NPC and
+// traffic sync, mission sync, riding in the *local* player's vehicle as a passenger.
+#include "kerosene.h"
+#include "net.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace online {
+namespace {
+
+// ---- tuning constants (Phase 1 report, section 5.4) ------------------------------------
+constexpr float kSnapDistanceM = 3.0f;      // on foot: error above this -> teleport (snap)
+constexpr float kTaskDeadbandM = 0.5f;      // on foot: error below this -> stand still
+constexpr float kTaskReissueSec = 0.4;      // min spacing between go-to task reissues (coop)
+constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
+constexpr double kDeadReckonMaxSec = 0.250; // vehicle: max extrapolation past the last snapshot
+constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
+constexpr double kWarnAfterSec = 5.0;       // no packet for this long: warn
+constexpr double kTimeoutSec = 10.0;        // no packet for this long: auto disconnect
+constexpr double kHelloRetrySec = 0.5;      // client HELLO retransmit spacing (10 tries)
+constexpr int kHelloMaxTries = 10;
+constexpr double kInterpDelaySecDefault = 0.100;  // receive-side interpolation delay
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 6.28318530717958647692f;
+
+// ---- settings (online.ini) ---------------------------------------------------------------
+struct Settings {
+    std::string name = "Player";
+    int hostPort = 27450;
+    std::string joinIp = "127.0.0.1";
+    int joinPort = 27450;
+    bool remoteInvincible = true;
+    int interpDelayMs = 100;
+};
+Settings g_cfg;
+bool g_cfgLoaded = false;
+
+std::wstring iniPath() { return util::dataDir() + L"online.ini"; }
+
+void loadCfg() {
+    util::Ini ini;
+    if (ini.load(iniPath())) {
+        g_cfg.name = ini.get("name", g_cfg.name);
+        g_cfg.hostPort = ini.geti("host_port", g_cfg.hostPort);
+        g_cfg.joinIp = ini.get("join_ip", g_cfg.joinIp);
+        g_cfg.joinPort = ini.geti("join_port", g_cfg.joinPort);
+        g_cfg.remoteInvincible = ini.geti("remote_invincible", 1) != 0;
+        g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
+    }
+    if (g_cfg.name.empty()) g_cfg.name = "Player";
+    g_cfg.name = g_cfg.name.substr(0, 24);
+    g_cfg.hostPort = std::max(1, std::min(65535, g_cfg.hostPort));
+    g_cfg.joinPort = std::max(1, std::min(65535, g_cfg.joinPort));
+    g_cfgLoaded = true;
+}
+
+void saveCfg() {
+    util::Ini ini;
+    ini.load(iniPath());  // keep unknown keys
+    ini.set("name", g_cfg.name);
+    ini.seti("host_port", g_cfg.hostPort);
+    ini.set("join_ip", g_cfg.joinIp);
+    ini.seti("join_port", g_cfg.joinPort);
+    ini.seti("remote_invincible", g_cfg.remoteInvincible ? 1 : 0);
+    ini.seti("interp_delay_ms", g_cfg.interpDelayMs);
+    ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
+}
+
+// ---- state --------------------------------------------------------------------------------
+enum class State { Off, Listening, Connecting, Connected };
+State g_state = State::Off;
+std::string g_peerName;
+double g_lastRecvAt = 0;       // util::now() of the newest peer traffic (snapshot or inbox)
+double g_lastSnapSentAt = 0;
+double g_lastPingSentAt = 0;
+double g_connectAt = 0;
+int g_helloTries = 0;
+double g_lastHelloAt = 0;
+bool g_warned = false;
+int g_pingMs = -1;             // last measured RTT, -1 unknown
+uint32_t g_pingSentTick = 0;   // GET_GAME_TIMER value carried by the last PING
+
+// The remote player as reproduced in *this* game.
+Ped g_remote;
+uint64_t g_remoteModel = 0;    // model key the current g_remote was built from
+bool g_remoteSpawnBusy = false;
+Vehicle g_remoteVeh;
+uint64_t g_remoteVehModel = 0;
+bool g_remoteVehSpawnBusy = false;
+bool g_remoteInVeh = false;
+int g_blip = 0;
+bool g_blipAttached = false;
+uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
+double g_lastTaskAt = 0;       // last TASK_GO_TO_COORD_ANY_MEANS issue time
+float g_lastTaskX = 0, g_lastTaskY = 0;
+
+// Received snapshots for interpolation: the two newest, with local arrival times.
+struct TimedSnap {
+    netproto::Snapshot s{};
+    double at = 0;
+    bool valid = false;
+};
+TimedSnap g_snapPrev, g_snapLast;
+uint32_t g_lastSnapSeq = 0;
+
+// Sending-side velocity derivation (no GET_ENTITY_VELOCITY exists: position deltas only).
+Vector3 g_prevPos{};
+double g_prevPosAt = 0;
+Vector3 g_prevVehPos{};
+double g_prevVehPosAt = 0;
+
+// ---- small maths helpers ------------------------------------------------------------------
+// Wrap an angle difference to [-pi, pi): the shortest way around. Angles in this game are
+// radians; the same helper serves degree-valued rotation components by wrapping at 360.
+float wrapPi(float a) {
+    while (a >= kPi) a -= kTwoPi;
+    while (a < -kPi) a += kTwoPi;
+    return a;
+}
+float lerpAngle(float a, float b, float t) { return a + wrapPi(b - a) * t; }
+float wrapDeg(float a) {
+    while (a >= 180.f) a -= 360.f;
+    while (a < -180.f) a += 360.f;
+    return a;
+}
+float lerpAngleDeg(float a, float b, float t) { return a + wrapDeg(b - a) * t; }
+// Rotation components come from GET_ENTITY_ROTATION; their unit is learned by the game
+// layer for the camera, but entity rotations in the base mod are passed back verbatim
+// (vehicles.cpp resets a vehicle with GET/SET_ENTITY_ROTATION unchanged). Interpolating
+// component-wise with a 360 wrap is correct for degrees; for radians the wrap would only
+// differ at exactly +-pi, where lerpAngle-style wrapping also applies. We therefore
+// interpolate with the degree wrap only when the jump is large, and otherwise lerp raw -
+// in practice consecutive snapshots differ by a few degrees at most.
+float lerpRot(float a, float b, float t) {
+    float d = b - a;
+    if (d > 180.f || d < -180.f) return a + wrapDeg(d) * t;  // crossed the 0/360 seam
+    if (d > kPi || d < -kPi) return a + wrapPi(d) * t;       // crossed the -pi/pi seam
+    return a + d * t;
+}
+float dist3(const float a[3], const float b[3]) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// ---- remote entity lifecycle ---------------------------------------------------------------
+void setupRemotePed(Ped p) {
+    // coop.cpp setUp(), with "ours" always true: the remote ped is always one we made.
+    const engine::Handle h = toHandle(p), me = toHandle(game::me());
+    engine::entity::keep(h);
+    engine::ped::setSide(h, engine::ped::side(me));
+    engine::ped::stripLaw(h);
+    engine::entity::setHealth(h, 400);
+    ENTITY::SET_ENTITY_VISIBLE(p, TRUE);
+    ENTITY::RESET_ENTITY_ALPHA(p);
+    ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
+    ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
+    engine::ped::ignoreEvents(h);
+    engine::entity::setInvincible(h, g_cfg.remoteInvincible);
+    engine::ped::clearTasks(h, false);
+}
+
+void removeBlip() {
+    if (g_blip) engine::blips::remove(g_blip);
+    g_blip = 0;
+    g_blipAttached = false;
+}
+
+void deleteRemoteEntities() {
+    removeBlip();
+    Ped p = g_remote;
+    Vehicle v = g_remoteVeh;
+    g_remote = Ped{};
+    g_remoteVeh = Vehicle{};
+    g_remoteModel = 0;
+    g_remoteVehModel = 0;
+    g_remoteInVeh = false;
+    g_remoteWeapon = 0;
+    if (game::exists(v)) {
+        jobs::post("Online: removing remote vehicle", [v]() mutable {
+            Vehicle x = v;
+            game::deleteEntity(x);
+        });
+    }
+    if (game::exists(p)) {
+        engine::entity::setInvincible(toHandle(p), false);
+        jobs::post("Online: removing remote player", [p]() mutable {
+            Ped x = p;
+            game::deleteEntity(x);
+        });
+    }
+}
+
+// Spawn (or respawn, when the model changed) the remote ped at the snapshot position.
+// Runs partly on the worker fiber: model load + create must wait for the game.
+void spawnRemotePed(const netproto::Snapshot& s) {
+    if (g_remoteSpawnBusy || !s.pedModelKey) return;
+    if (game::exists(g_remote) && g_remoteModel == s.pedModelKey) return;
+    g_remoteSpawnBusy = true;
+    const uint64_t key = s.pedModelKey;
+    const Vector3 pos = game::vec(s.pos[0], s.pos[1], s.pos[2]);
+    const float heading = s.heading;
+    const bool replacing = game::exists(g_remote);
+    Ped old = g_remote;
+    jobs::post("Online: remote player", [key, pos, heading, replacing, old]() mutable {
+        if (replacing && game::exists(old)) game::deleteEntity(old);
+        if (!game::loadModel(key, 6000) || !game::modelIsPed(key)) {
+            game::releaseModel(key);
+            g_remoteSpawnBusy = false;
+            util::log("online: remote ped model 0x%016llX is not a ped this build can make",
+                      (unsigned long long)key);
+            return;
+        }
+        Ped p;
+        const bool ok = game::createPed(key, pos, heading, &p);
+        game::releaseModel(key);
+        g_remoteSpawnBusy = false;
+        if (!ok || !game::exists(p)) {
+            util::log("online: could not create the remote ped (ViceHook.log)");
+            return;
+        }
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(p, TRUE, TRUE);
+        setupRemotePed(p);
+        g_remote = p;
+        g_remoteModel = key;
+        g_remoteWeapon = 0;
+        removeBlip();  // re-attach to the new ped on the next tick
+        util::log("online: remote player spawned (model 0x%016llX)", (unsigned long long)key);
+    });
+}
+
+void spawnRemoteVehicle(const netproto::Snapshot& s) {
+    if (g_remoteVehSpawnBusy || !s.vehModelKey) return;
+    if (game::exists(g_remoteVeh) && g_remoteVehModel == s.vehModelKey) return;
+    g_remoteVehSpawnBusy = true;
+    const uint64_t key = s.vehModelKey;
+    const Vector3 pos = game::vec(s.vehPos[0], s.vehPos[1], s.vehPos[2]);
+    const float heading = s.heading;
+    Vehicle old = g_remoteVeh;
+    const bool replacing = game::exists(old);
+    jobs::post("Online: remote vehicle", [key, pos, heading, replacing, old]() mutable {
+        if (replacing && game::exists(old)) game::deleteEntity(old);
+        if (!game::loadModel(key, 6000) || !game::modelIsVehicle(key)) {
+            game::releaseModel(key);
+            g_remoteVehSpawnBusy = false;
+            util::log("online: remote vehicle model 0x%016llX is not a vehicle this build can make",
+                      (unsigned long long)key);
+            return;
+        }
+        Vehicle v;
+        const bool ok = game::createVehicle(key, pos, heading, &v);
+        game::releaseModel(key);
+        g_remoteVehSpawnBusy = false;
+        if (!ok || !game::exists(v)) {
+            util::log("online: could not create the remote vehicle (ViceHook.log)");
+            return;
+        }
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
+        g_remoteVeh = v;
+        g_remoteVehModel = key;
+        // Put the driver straight into the driver's seat (warp style, as in coop's fallback).
+        if (game::exists(g_remote)) engine::ped::putInVehicle(toHandle(g_remote), toHandle(v), -1);
+        util::log("online: remote vehicle spawned (model 0x%016llX)", (unsigned long long)key);
+    });
+}
+
+void dropRemoteVehicle() {
+    // MVP choice: the reproduced vehicle is deleted when the peer gets out. Keeping it
+    // would leave an unowned duplicate of a vehicle the peer may drive away in their own
+    // game a moment later, and two copies of "the same" car would then diverge. Deleting
+    // is the simple, non-diverging option; the peer's next drive spawns a fresh one.
+    Vehicle v = g_remoteVeh;
+    g_remoteVeh = Vehicle{};
+    g_remoteVehModel = 0;
+    g_remoteInVeh = false;
+    if (game::exists(v)) {
+        jobs::post("Online: removing remote vehicle", [v]() mutable {
+            Vehicle x = v;
+            game::deleteEntity(x);
+        });
+    }
+}
+
+// ---- connection control ----------------------------------------------------------------------
+void disconnect(bool notifyPeer, const char* why) {
+    if (g_state == State::Off) return;
+    if (notifyPeer && net::running()) {
+        net::sendEvent(netproto::EventKind::Bye, 0, 0);
+        net::sendBye();
+    }
+    net::stop();
+    deleteRemoteEntities();
+    g_state = State::Off;
+    g_peerName.clear();
+    g_snapPrev.valid = g_snapLast.valid = false;
+    g_pingMs = -1;
+    g_warned = false;
+    if (why) util::notify("Online: %s", why);
+    util::log("online: disconnected (%s)", why ? why : "-");
+}
+
+void startHost() {
+    if (!g_cfgLoaded) loadCfg();
+    disconnect(false, nullptr);
+    std::string err;
+    if (!net::startHost(uint16_t(g_cfg.hostPort), &err)) {
+        util::notify("Online: could not host on port %d (%s)", g_cfg.hostPort, err.c_str());
+        return;
+    }
+    g_state = State::Listening;
+    g_lastRecvAt = util::now();
+    util::notify("Online: hosting on UDP %d - waiting for a player to join", g_cfg.hostPort);
+}
+
+void startJoin(const std::string& ip, int port) {
+    if (!g_cfgLoaded) loadCfg();
+    disconnect(false, nullptr);
+    std::string err;
+    if (!net::startClient(ip, uint16_t(port), &err)) {
+        util::notify("Online: could not connect to %s:%d (%s)", ip.c_str(), port, err.c_str());
+        return;
+    }
+    g_cfg.joinIp = ip;
+    g_cfg.joinPort = port;
+    saveCfg();
+    g_state = State::Connecting;
+    g_connectAt = util::now();
+    g_helloTries = 0;
+    g_lastHelloAt = 0;
+    util::notify("Online: joining %s:%d ...", ip.c_str(), port);
+}
+
+void onConnected(const std::string& peerName) {
+    g_state = State::Connected;
+    g_peerName = peerName.empty() ? "Player 2" : peerName;
+    g_lastRecvAt = util::now();
+    g_warned = false;
+    util::notify("Online: connected to %s", g_peerName.c_str());
+    util::log("online: connected, peer '%s', session %u", g_peerName.c_str(), net::sessionId());
+}
+
+// ---- sending: build a snapshot of the local player -------------------------------------------
+void buildAndSendSnapshot() {
+    Ped me = game::me();
+    if (!game::exists(me)) return;
+    const double now = util::now();
+    const Vector3 pos = game::coords(me);
+
+    netproto::Snapshot s{};
+    s.pedModelKey = game::modelOf(me);
+    s.pos[0] = pos.x; s.pos[1] = pos.y; s.pos[2] = pos.z;
+    // Velocity from position deltas (there is no GET_ENTITY_VELOCITY native; coop.cpp's
+    // drive() derives a vehicle's forward speed the same way).
+    if (g_prevPosAt > 0) {
+        const double dt = now - g_prevPosAt;
+        if (dt > 0.001 && dt < 0.5) {
+            s.vel[0] = float((pos.x - g_prevPos.x) / dt);
+            s.vel[1] = float((pos.y - g_prevPos.y) / dt);
+            s.vel[2] = float((pos.z - g_prevPos.z) / dt);
+        }
+    }
+    g_prevPos = pos;
+    g_prevPosAt = now;
+
+    const Vector3 rot = ENTITY::GET_ENTITY_ROTATION(me, 2);
+    s.rot[0] = rot.x; s.rot[1] = rot.y; s.rot[2] = rot.z;
+    s.heading = game::heading(me);
+    s.weaponHash = weapons::current(me);
+
+    const engine::Handle h = toHandle(me);
+    uint8_t flags = 0;
+    if (engine::entity::isDead(h)) flags |= netproto::kFlagDead;
+    if (engine::entity::inAir(h)) flags |= netproto::kFlagInAir;
+    if (engine::ped::isRagdoll(h)) flags |= netproto::kFlagRagdoll;
+    if (PED::IS_PED_SWIMMING(me)) flags |= netproto::kFlagSwimming;
+
+    // Move state from the game's own ped queries (names/ids from natives.h; the walking /
+    // running / sprinting queries live in the TASK namespace there).
+    uint8_t move = netproto::kMoveIdle;
+    if (flags & (netproto::kFlagInAir)) move = netproto::kMoveAir;
+    else if (PED::IS_PED_JUMPING(me)) move = netproto::kMoveAir;
+    else if (TASK::IS_PED_SPRINTING(me)) move = netproto::kMoveSprint;
+    else if (TASK::IS_PED_RUNNING(me)) move = netproto::kMoveRun;
+    else if (TASK::IS_PED_WALKING(me)) move = netproto::kMoveWalk;
+    s.moveState = move;
+
+    // Vehicle block.
+    const engine::Handle v = engine::ped::vehicleUsing(h);
+    if (v.valid() && engine::ped::inAnyVehicle(h)) {
+        flags |= netproto::kFlagInVehicle;
+        const Entity ve = toEntity(v);
+        int seat = -1;
+        for (int i = -1; i < 7; ++i)
+            if (engine::vehicle::pedInSeat(v, i) == h) { seat = i; break; }
+        s.seat = int8_t(seat);
+        s.vehModelKey = game::modelOf(ve);
+        const Vector3 vp = game::coords(ve);
+        s.vehPos[0] = vp.x; s.vehPos[1] = vp.y; s.vehPos[2] = vp.z;
+        if (g_prevVehPosAt > 0) {
+            const double dt = now - g_prevVehPosAt;
+            if (dt > 0.001 && dt < 0.5) {
+                s.vehVel[0] = float((vp.x - g_prevVehPos.x) / dt);
+                s.vehVel[1] = float((vp.y - g_prevVehPos.y) / dt);
+                s.vehVel[2] = float((vp.z - g_prevVehPos.z) / dt);
+            }
+        }
+        g_prevVehPos = vp;
+        g_prevVehPosAt = now;
+        const Vector3 vr = ENTITY::GET_ENTITY_ROTATION(ve, 2);
+        s.vehRot[0] = vr.x; s.vehRot[1] = vr.y; s.vehRot[2] = vr.z;
+        s.vehSpeed = engine::entity::speed(v);
+    } else {
+        g_prevVehPosAt = 0;
+    }
+    s.flags = flags;
+    net::sendSnapshot(s);
+}
+
+// ---- receiving: interpolation ------------------------------------------------------------------
+// The position/rotation to show at local time `now`: interpolate between the two newest
+// snapshots at (now - interp delay); past the newest one, extrapolate by its velocity for
+// at most kDeadReckonMaxSec (used by the vehicle path).
+bool sampleRemote(double now, netproto::Snapshot* out, float* alpha) {
+    if (!g_snapLast.valid) return false;
+    const double delay = std::max(0, g_cfg.interpDelayMs) / 1000.0;
+    const double t = now - delay;
+    if (!g_snapPrev.valid || t >= g_snapLast.at) {
+        *out = g_snapLast.s;
+        if (alpha) *alpha = 1.f;
+        return true;
+    }
+    if (t <= g_snapPrev.at) {
+        *out = g_snapPrev.s;
+        if (alpha) *alpha = 0.f;
+        return true;
+    }
+    const double span = g_snapLast.at - g_snapPrev.at;
+    const float a = span > 0.0001 ? float((t - g_snapPrev.at) / span) : 1.f;
+    const netproto::Snapshot& A = g_snapPrev.s;
+    const netproto::Snapshot& B = g_snapLast.s;
+    *out = B;  // discrete fields (flags, models, weapon) always come from the newest
+    for (int i = 0; i < 3; ++i) {
+        out->pos[i] = A.pos[i] + (B.pos[i] - A.pos[i]) * a;
+        out->vehPos[i] = A.vehPos[i] + (B.vehPos[i] - A.vehPos[i]) * a;
+        out->rot[i] = lerpRot(A.rot[i], B.rot[i], a);
+        out->vehRot[i] = lerpRot(A.vehRot[i], B.vehRot[i], a);
+        out->vel[i] = B.vel[i];
+        out->vehVel[i] = B.vehVel[i];
+    }
+    out->heading = lerpAngle(A.heading, B.heading, a);
+    if (alpha) *alpha = a;
+    return true;
+}
+
+// ---- receiving: apply to the reproduced entities ----------------------------------------------
+void applyRemote(double now) {
+    netproto::Snapshot cur;
+    if (!sampleRemote(now, &cur, nullptr)) return;
+
+    // Model first: a different model means a rebuild (worker fiber).
+    if (cur.pedModelKey && (!game::exists(g_remote) || g_remoteModel != cur.pedModelKey)) {
+        spawnRemotePed(cur);
+        if (!game::exists(g_remote)) return;  // still spawning
+    }
+    if (!game::exists(g_remote)) return;
+    const engine::Handle h = toHandle(g_remote);
+
+    // Weapon look: give + equip when it changes (worker fiber: the give waits).
+    if (cur.weaponHash && cur.weaponHash != g_remoteWeapon) {
+        g_remoteWeapon = cur.weaponHash;
+        const uint32_t w = cur.weaponHash;
+        Ped p = g_remote;
+        jobs::post("Online: remote weapon", [p, w] {
+            if (game::exists(p)) weapons::giveTo(p, w, true);
+        });
+    }
+
+    const bool inVeh = (cur.flags & netproto::kFlagInVehicle) != 0;
+    if (inVeh) {
+        // Vehicle path: make sure the reproduced vehicle exists, the ped sits in it,
+        // and the vehicle (not the ped) is what we move.
+        if (cur.vehModelKey && (!game::exists(g_remoteVeh) || g_remoteVehModel != cur.vehModelKey))
+            spawnRemoteVehicle(cur);
+        if (game::exists(g_remoteVeh)) {
+            const engine::Handle vh = toHandle(g_remoteVeh);
+            if (!g_remoteInVeh || engine::ped::vehicleUsing(h) != vh) {
+                engine::ped::clearTasks(h, true);
+                engine::ped::putInVehicle(h, vh, -1);
+            }
+            g_remoteInVeh = true;
+            // Dead reckoning: target = newest vehPos + vel * (time since it was taken),
+            // clamped; then snap or place directly (vehicles get no go-to task).
+            netproto::Snapshot target = cur;
+            if (g_snapLast.valid) {
+                double extra = (now - std::max(0, g_cfg.interpDelayMs) / 1000.0) - g_snapLast.at;
+                if (extra < 0) extra = 0;
+                if (extra > kDeadReckonMaxSec) extra = kDeadReckonMaxSec;
+                for (int i = 0; i < 3; ++i)
+                    target.vehPos[i] = g_snapLast.s.vehPos[i] + g_snapLast.s.vehVel[i] * float(extra);
+            }
+            const Vector3 vp = game::coords(toEntity(vh));
+            const float curPos[3] = {vp.x, vp.y, vp.z};
+            const float err = dist3(curPos, target.vehPos);
+            ENTITY::SET_ENTITY_ROTATION(toEntity(vh),
+                                        game::vec(target.vehRot[0], target.vehRot[1], target.vehRot[2]), 2, TRUE);
+            if (err > kVehSnapDistanceM) {
+                game::teleport(toEntity(vh), game::vec(target.vehPos[0], target.vehPos[1], target.vehPos[2]));
+            } else {
+                // Nudge towards the target with the snapshot velocity plus a correction.
+                Vector3 vel = game::vec(target.vehVel[0] + (target.vehPos[0] - vp.x) * 4.f,
+                                        target.vehVel[1] + (target.vehPos[1] - vp.y) * 4.f,
+                                        target.vehVel[2] + (target.vehPos[2] - vp.z) * 4.f);
+                ENTITY::SET_ENTITY_VELOCITY(toEntity(vh), vel);
+            }
+            return;
+        }
+        // Vehicle not ready yet (spawning): fall through and place the ped on foot.
+    } else if (g_remoteInVeh || game::exists(g_remoteVeh)) {
+        // The peer got out: take our ped out too, then drop the reproduced vehicle.
+        if (engine::ped::inAnyVehicle(h)) engine::ped::leaveVehicle(h);
+        dropRemoteVehicle();
+    }
+
+    // On-foot path: hybrid interpolation (Phase 1 report, section 5.4).
+    const Vector3 my = game::coords(g_remote);
+    const float myPos[3] = {my.x, my.y, my.z};
+    const float err = dist3(myPos, cur.pos);
+    if (err > kSnapDistanceM) {
+        engine::ped::clearTasks(h, true);
+        game::teleport(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]));
+        engine::entity::setHeading(h, cur.heading);
+        g_lastTaskAt = 0;
+        return;
+    }
+    ENTITY::SET_ENTITY_ROTATION(g_remote, game::vec(cur.rot[0], cur.rot[1], cur.rot[2]), 2, TRUE);
+    if (err < kTaskDeadbandM) {
+        if (cur.moveState == netproto::kMoveIdle) engine::ped::standStill(h);
+        engine::entity::setHeading(h, cur.heading);
+        return;
+    }
+    // Near: let the game walk/run there so the animation and footwork are its own.
+    const float speed = cur.moveState == netproto::kMoveSprint ? 3.0f
+                        : cur.moveState == netproto::kMoveRun ? 2.0f
+                        : cur.moveState == netproto::kMoveWalk ? 1.0f : 2.0f;
+    const bool moved = std::fabs(cur.pos[0] - g_lastTaskX) > 0.4f || std::fabs(cur.pos[1] - g_lastTaskY) > 0.4f;
+    if (moved || now - g_lastTaskAt > kTaskReissueSec) {
+        TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
+                                         speed, Entity{}, FALSE, 0, 0.f);
+        g_lastTaskAt = now;
+        g_lastTaskX = cur.pos[0];
+        g_lastTaskY = cur.pos[1];
+    }
+}
+
+// Blip + overhead name for the reproduced ped.
+void drawRemoteMarkers() {
+    if (!game::exists(g_remote)) return;
+    const engine::Handle h = toHandle(g_remote);
+    // Blip: attach once; if the game would not pin it, follow with moveTo each frame.
+    if (engine::blips::available()) {
+        if (!g_blip) {
+            g_blip = engine::blips::addAt(engine::entity::position(h), util::joaat("blip_style_friendly"));
+            if (g_blip) {
+                engine::blips::setIcon(g_blip, util::joaat("blip_npc"));
+                g_blipAttached = engine::blips::attach(g_blip, h);
+            }
+        } else if (!g_blipAttached || !engine::blips::exists(g_blip)) {
+            engine::blips::moveTo(g_blip, engine::entity::position(h));
+        }
+    }
+    // Overhead name (ViceHook overlay via ui::, projected like npc.cpp's marker).
+    if (ui::hidden()) return;
+    Vector3 head = game::coords(g_remote);
+    head.z += 2.2f;
+    float sx, sy;
+    if (!game::worldToScreen(head, &sx, &sy)) return;
+    const float d = game::dist(game::coords(g_remote), game::coords(game::me()));
+    const std::string label = util::fmt("%s  %.0f m", g_peerName.c_str(), d);
+    const float lw = float(util::utf8Len(label)) * 0.0125f * 0.56f / ui::winAspect();
+    ui::rect(sx - lw * 0.5f - ui::PX(6), sy - ui::PY(10), lw + ui::PX(12), ui::PY(20), 0x0A0713C8);
+    ui::text(label, sx, sy, 0.0125f, 0xFFFFFFFF, 1);
+}
+
+void handleEvent(const net::Inbox& in) {
+    using namespace netproto;
+    switch (static_cast<EventKind>(in.event.kind)) {
+    case EventKind::ModelChanged:
+        // The snapshot stream carries the model too; the rebuild happens in applyRemote.
+        util::log("online: peer changed model (event)");
+        break;
+    case EventKind::EnterVehicle:
+    case EventKind::ExitVehicle:
+        // Same: transitions are visible in the snapshot flags; nothing extra to do in MVP.
+        break;
+    case EventKind::Respawned:
+        g_snapPrev.valid = false;  // force a snap to the respawn position
+        break;
+    case EventKind::Bye:
+        disconnect(false, "the other player left");
+        break;
+    }
+}
+
+void pollNet(double now) {
+    // Snapshots (double buffer, latest seq wins - enforced in net.cpp too).
+    netproto::Snapshot s;
+    uint32_t seq = 0;
+    if (net::latestSnapshot(&s, &seq) && seq != g_lastSnapSeq) {
+        if (!g_lastSnapSeq || seq > g_lastSnapSeq) {
+            g_snapPrev = g_snapLast;
+            g_snapLast = TimedSnap{s, now, true};
+            g_lastSnapSeq = seq;
+            g_lastRecvAt = now;
+            g_warned = false;
+            if (g_state == State::Connected) {
+                if (s.pedModelKey && !game::exists(g_remote)) spawnRemotePed(s);
+            }
+        }
+    }
+    // Control packets.
+    net::Inbox in;
+    while (net::pollInbox(&in)) {
+        g_lastRecvAt = now;
+        switch (in.type) {
+        case netproto::Type::Hello:
+            if (g_state == State::Listening) {
+                char name[64];
+                netproto::getName(in.hello.name, name, sizeof name);
+                Ped me = game::me();
+                net::sendWelcome(g_cfg.name, game::exists(me) ? game::modelOf(me) : 0);
+                onConnected(name);
+                if (in.hello.pedModelKey) {
+                    netproto::Snapshot seed{};
+                    seed.pedModelKey = in.hello.pedModelKey;
+                    const Vector3 mp = game::exists(me) ? game::coords(me) : Vector3{};
+                    seed.pos[0] = mp.x; seed.pos[1] = mp.y; seed.pos[2] = mp.z;
+                    spawnRemotePed(seed);  // refined by the first real snapshot
+                }
+            }
+            break;
+        case netproto::Type::Welcome:
+            if (g_state == State::Connecting) {
+                char name[64];
+                netproto::getName(in.welcome.name, name, sizeof name);
+                onConnected(name);
+                if (in.welcome.pedModelKey) {
+                    netproto::Snapshot seed{};
+                    seed.pedModelKey = in.welcome.pedModelKey;
+                    Ped me = game::me();
+                    const Vector3 mp = game::exists(me) ? game::coords(me) : Vector3{};
+                    seed.pos[0] = mp.x; seed.pos[1] = mp.y; seed.pos[2] = mp.z;
+                    spawnRemotePed(seed);
+                }
+            }
+            break;
+        case netproto::Type::Event:
+            handleEvent(in);
+            break;
+        case netproto::Type::Pong:
+            // RTT from our own game timer, echoed back by the peer's net thread.
+            g_pingMs = int(uint32_t(MISC::GET_GAME_TIMER()) - in.pingTickMs);
+            if (g_pingMs < 0 || g_pingMs > 60000) g_pingMs = -1;
+            break;
+        case netproto::Type::Bye:
+            disconnect(false, "the other player left");
+            return;
+        default:
+            break;
+        }
+    }
+}
+
+}  // namespace
+
+int buildMenu() {
+    if (!g_cfgLoaded) loadCfg();
+    const int id = ui::create("Online Co-op");
+    ui::get(id)
+        .action("Host (Port)", "Wait for the other player on the port in online.ini (Host Port below). They join with your IP address (LAN or Tailscale).", [] {
+            startHost();
+        })
+        .val([] { return util::fmt("UDP %d", g_cfg.hostPort); })
+        .action("Join IP", "Type the host's IP and port, e.g. 192.168.1.20:27450 or 100.64.0.2:27450 (Tailscale).", [] {
+            const std::string init = util::fmt("%s:%d", g_cfg.joinIp.c_str(), g_cfg.joinPort);
+            ui::textInput("Host IP:Port", init, [](const std::string& v) {
+                const size_t colon = v.rfind(':');
+                std::string ip = util::trim(colon == std::string::npos ? v : v.substr(0, colon));
+                int port = g_cfg.joinPort;
+                if (colon != std::string::npos) {
+                    const int p = std::atoi(v.substr(colon + 1).c_str());
+                    if (p > 0 && p <= 65535) port = p;
+                }
+                if (ip.empty()) return util::notify("Online: no IP given");
+                startJoin(ip, port);
+            });
+        })
+        .action("Disconnect", "Leave the session and remove the other player's character from your game.", [] {
+            disconnect(true, "disconnected");
+        })
+        .info("Status", "Session state, the other player's name, distance and ping.", [] {
+            switch (g_state) {
+            case State::Listening: return util::fmt("Hosting on UDP %d - waiting...", g_cfg.hostPort);
+            case State::Connecting: return std::string("Joining...");
+            case State::Connected: {
+                float d = 0;
+                if (game::exists(g_remote) && game::exists(game::me()))
+                    d = game::dist(game::coords(g_remote), game::coords(game::me()));
+                const std::string ping = g_pingMs >= 0 ? util::fmt("%d ms", g_pingMs) : std::string("-");
+                return util::fmt("Connected: %s - %.0f m - ping %s", g_peerName.c_str(), d, ping.c_str());
+            }
+            default: return std::string("Off");
+            }
+        })
+        .action("Player Name", "The name shown over your character on the other player's screen.", [] {
+            ui::textInput("Player name", g_cfg.name, [](const std::string& v) {
+                const std::string t = util::trim(v);
+                if (!t.empty()) { g_cfg.name = t.substr(0, 24); saveCfg(); }
+            });
+        })
+        .val([] { return g_cfg.name; })
+        .integer("Host Port", &g_cfg.hostPort, 1, 65535, 1, "%d", "The UDP port Host listens on. Saved to online.ini.", [] { saveCfg(); })
+        .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "The other player's character takes no damage in your game. On by default.", [] {
+            saveCfg();
+            if (game::exists(g_remote)) engine::entity::setInvincible(toHandle(g_remote), g_cfg.remoteInvincible);
+        })
+        .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions).", [] { return std::string(); });
+    return id;
+}
+
+void tick(double now) {
+    if (!g_cfgLoaded) loadCfg();
+    if (g_state == State::Off) return;
+
+    // Client: retransmit HELLO until the host answers (WELCOME flips us to Connected).
+    if (g_state == State::Connecting) {
+        if (g_helloTries < kHelloMaxTries && now - g_lastHelloAt >= kHelloRetrySec) {
+            Ped me = game::me();
+            net::sendHello(g_cfg.name, game::exists(me) ? game::modelOf(me) : 0);
+            ++g_helloTries;
+            g_lastHelloAt = now;
+        }
+        if (now - g_connectAt > kHelloMaxTries * kHelloRetrySec + 2.0) {
+            disconnect(false, "no answer from the host (check IP, port and firewall)");
+            return;
+        }
+    }
+
+    pollNet(now);
+    if (g_state == State::Off) return;  // a BYE may have disconnected us inside pollNet
+
+    if (g_state == State::Connected) {
+        // Timeout / silence handling.
+        const double silent = now - g_lastRecvAt;
+        if (silent > kTimeoutSec) {
+            disconnect(false, "connection timed out (no packets for 10 s)");
+            return;
+        }
+        if (silent > kWarnAfterSec && !g_warned) {
+            g_warned = true;
+            util::notify("Online: no packets from %s for 5 s...", g_peerName.c_str());
+        }
+        // Outgoing snapshots at 20 Hz and a ping every second.
+        if (now - g_lastSnapSentAt >= 1.0 / kSnapshotHz) {
+            buildAndSendSnapshot();
+            g_lastSnapSentAt = now;
+        }
+        if (now - g_lastPingSentAt >= 1.0) {
+            g_pingSentTick = uint32_t(MISC::GET_GAME_TIMER());
+            net::sendPing(g_pingSentTick);
+            g_lastPingSentAt = now;
+        }
+        applyRemote(now);
+        drawRemoteMarkers();
+    }
+}
+
+}  // namespace online

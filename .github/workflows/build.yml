@@ -1,0 +1,70 @@
+name: Build Multiplay.asi
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Multiplay.asi
+        shell: cmd
+        run: build.bat
+
+      - name: Verify artifact
+        shell: pwsh
+        run: |
+          if (-not (Test-Path build/Multiplay.asi)) { throw "build/Multiplay.asi missing" }
+          Get-Item build/Multiplay.asi | Select-Object Name, Length
+
+      - name: Build and run net loopback test
+        shell: cmd
+        run: tests\netloop\build_net_test.bat
+
+      # ViceHook.dll and its larp loader (bin/xinput1_4.dll) are NOT built from source in
+      # this repository (sdk/vicehook ships headers + .def only) and are NOT committed.
+      # They are taken from the official Kerosene release below, pinned by URL + SHA-256.
+      # The Friendzone redistribution is deliberately not used.
+      - name: Fetch ViceHook from the pinned official Kerosene release
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ACDevkit/Kerosene/releases/download/v0.10.0-alpha/Kerosene-0.10.0-alpha-larp.zip"
+          $expect = "f744fc508268ba6d8e7d875f1c4e5b081852be67b29f5144a224059421a824fc"
+          Invoke-WebRequest -Uri $url -OutFile kerosene-larp.zip
+          $hash = (Get-FileHash -Algorithm SHA256 kerosene-larp.zip).Hash.ToLower()
+          Write-Host "Kerosene larp zip sha256: $hash"
+          if ($hash -ne $expect) { throw "SHA-256 mismatch for the pinned Kerosene release zip" }
+          Expand-Archive -Path kerosene-larp.zip -DestinationPath kerosene-larp -Force
+          Get-ChildItem -Recurse kerosene-larp | Select-Object FullName
+
+      - name: Stage install layout
+        shell: pwsh
+        run: |
+          $stage = "stage"
+          New-Item -ItemType Directory -Force "$stage/bin", "$stage/mods/Multiplay" | Out-Null
+          $loader = Get-ChildItem -Recurse kerosene-larp -Filter xinput1_4.dll | Select-Object -First 1
+          $hook = Get-ChildItem -Recurse kerosene-larp -Filter ViceHook.dll | Select-Object -First 1
+          if (-not $loader) { throw "xinput1_4.dll not found in the Kerosene larp zip" }
+          if (-not $hook) { throw "ViceHook.dll not found in the Kerosene larp zip" }
+          Copy-Item $loader.FullName "$stage/bin/xinput1_4.dll"
+          Copy-Item $hook.FullName "$stage/mods/ViceHook.dll"
+          Copy-Item build/Multiplay.asi "$stage/mods/Multiplay.asi"
+          # The data folder keeps the base mod's runtime name "Kerosene" (util::dataDir);
+          # inside the artifact it ships as mods/Multiplay/ and is renamed on install -
+          # see README.md. online.ini's live copy also lives in that folder.
+          Copy-Item -Recurse data/* "$stage/mods/Multiplay/"
+          Copy-Item online.ini "$stage/mods/Multiplay/online.ini"
+          Copy-Item README.md "$stage/README.md"
+          Copy-Item LICENSE "$stage/LICENSE"
+          Get-ChildItem -Recurse $stage | Select-Object FullName
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: multiplaymod-mvp
+          path: stage/
+          if-no-files-found: error

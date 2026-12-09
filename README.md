@@ -1,0 +1,161 @@
+# Multiplay — 2-player online co-op for larp (GTA VI) — MVP 0.1.0
+
+Two PCs, each running its own copy of **larp** (GTA VI, Xbox Series build **1.0.2.1**) with
+ViceHook, connect **directly by IP address** and free-roam together: each player sees the
+other player's character and the vehicle they are driving, synced over UDP.
+
+Multiplay is based on [Friendzone](https://github.com/Galacticlink/Friendzone) (MIT), which is
+itself built on [Kerosene](https://github.com/ACDevkit/Kerosene) (MIT) and the
+[ViceHook](https://github.com/0x000NULL/vicehook) SDK. **No patched `larp.exe` is used** —
+normal larp + `ViceHook.dll` + `Multiplay.asi` only. No `LARP_TRAINER=1`, no split screen.
+
+## Scope (MVP)
+
+**In:** host / join-by-IP, one remote player character + their current vehicle reproduced in
+your game, on-foot and driving sync (hybrid interpolation, see below), player name over the
+remote character's head, a map blip for the remote player, ping + distance display,
+disconnect / 10 s timeout cleanup.
+
+**Out (by design):** NPCs and traffic, mission progress, shooting / damage sync (weapons are
+visual only), physics-accurate collisions between the two players' vehicles, riding as a
+passenger in the *other* player's car (each vehicle is reproduced independently), NAT
+traversal (use a LAN or a virtual LAN such as Tailscale), 3+ players, voice.
+
+## How sync works
+
+- Winsock2 **UDP**, no external libraries. Snapshots at **20 Hz** (~120 bytes: position,
+  velocity derived from position deltas — this game build has no `GET_ENTITY_VELOCITY`
+  native — rotation, heading, weapon hash, move state, and the vehicle block when driving).
+- Reliable **EVENT** packets (model change / enter / exit vehicle / respawn / bye) use
+  ACK + retransmit, at most 3 sends.
+- All socket work runs on a dedicated net thread; game natives are only ever called from the
+  script fiber (`online::tick`), with received snapshots handed over through a
+  mutex-guarded double buffer. Entity creation goes through the worker fiber (`jobs::post`).
+- Reproduction: the remote ped is a locally spawned ped (same setup as the base mod's local
+  co-op Player 2: mission entity, same relationship group, law flags stripped, 400 HP,
+  events ignored, **invincible by default**). On foot it uses a **hybrid interpolation**:
+  close range → the game walks it with `TASK_GO_TO_COORD_ANY_MEANS` (so the animation is the
+  game's own); error > 3 m → teleport snap. Vehicles are placed by rotation + velocity with
+  **dead reckoning** (extrapolation capped at 250 ms), snapping past 5 m of error. All
+  heading/rotation interpolation is **shortest-angle** (wrapped, so crossing 0°/360° never
+  spins the long way around).
+- When the other player gets out of a car, the reproduced vehicle is **deleted** (keeping it
+  would leave a diverging duplicate once they drive off in their own game).
+
+## Building
+
+### Locally (Windows)
+
+1. Install Visual Studio 2022 (or Build Tools) with the **Desktop development with C++**
+   workload.
+2. Run `build.bat`. It produces `build\Multiplay.asi` (MSVC, `/std:c++17`, links
+   `ViceHook.lib` generated from `sdk\vicehook\ViceHook.def`, plus `ws2_32.lib`).
+
+### CI (GitHub Actions)
+
+`.github/workflows/build.yml` (windows-2022) builds the `.asi`, builds and **runs** the net
+loopback test, fetches ViceHook (next section), stages the install layout and uploads it as
+the **`multiplaymod-mvp`** artifact.
+
+## ViceHook.dll — where it comes from (pinned)
+
+`sdk/vicehook` in this repository contains only the SDK (headers + `ViceHook.def`); the DLL
+source is not included, so the DLL cannot be built from this repository. The DLL is
+therefore taken from the **official Kerosene release**, pinned exactly:
+
+- Release: Kerosene **v0.10.0-alpha**, file `Kerosene-0.10.0-alpha-larp.zip`
+- URL: <https://github.com/ACDevkit/Kerosene/releases/download/v0.10.0-alpha/Kerosene-0.10.0-alpha-larp.zip>
+- SHA-256: `f744fc508268ba6d8e7d875f1c4e5b081852be67b29f5144a224059421a824fc`
+
+CI downloads that zip, **fails the job if the SHA-256 does not match**, and extracts
+`mods\ViceHook.dll` and `bin\xinput1_4.dll` (ViceHook's larp loader) from it. The DLLs are
+**not committed to this repository**. The Friendzone redistribution of these binaries is
+deliberately not used (it is not verifiable from source).
+
+## Install (from the CI artifact)
+
+The artifact is staged as:
+
+```
+bin\xinput1_4.dll        (ViceHook's larp loader, from the pinned Kerosene release)
+mods\ViceHook.dll        (from the pinned Kerosene release)
+mods\Multiplay.asi       (built from this repository)
+mods\Multiplay\          (the data files + online.ini template)
+```
+
+Copy `bin` into your larp folder as-is. Copy `mods\ViceHook.dll` and `mods\Multiplay.asi`
+into `larp\mods\`. Then copy the artifact's `mods\Multiplay\` folder into `larp\mods\` and
+**rename it to `Kerosene`** — internally the mod still uses the base mod's data-folder name
+(`util::dataDir()` returns `mods\Kerosene\`), and its settings, model lists and `online.ini`
+all live there. This is a compatibility detail of the base code, kept on purpose; only the
+folder name is affected.
+
+Final layout inside the larp folder:
+
+```
+bin\xinput1_4.dll
+mods\ViceHook.dll
+mods\Multiplay.asi
+mods\Kerosene\           (data files; online.ini is created/updated here by the menu)
+```
+
+Start the game as usual (`series-x.cmd`). Press **F5** for the menu.
+
+## Playing
+
+1. Both players install as above and start the game.
+2. Player 1: **F5 → Online Co-op → Host (Port)** (default UDP **27450**). Allow the port in
+   Windows Firewall when asked (or add a UDP inbound rule for 27450).
+3. Player 2: **F5 → Online Co-op → Join IP**, type `host-ip:27450`
+   (e.g. `192.168.1.20:27450` on a LAN, or the host's `100.x.y.z` Tailscale address).
+4. The Status row shows the session state, the other player's name, distance and ping.
+   The other player's name also floats over their character, and they get a friendly blip
+   on your map.
+5. **Disconnect** removes the other player's character and vehicle from your game. If no
+   packets arrive for 5 s a warning is shown; after 10 s the session disconnects itself.
+
+## Testing
+
+- **Net layer only (one PC, no game):** `tests\netloop\build_net_test.bat` builds
+  `build\net_test.exe` from `src\net.cpp` + `tests\netloop\net_test.cpp` and runs it. One
+  endpoint is the real net layer as a client; the other is a hand-rolled raw-socket host in
+  the same process. It verifies the HELLO→WELCOME handshake, session adoption, snapshot
+  sequence numbers both ways (stale sequences are dropped), EVENT/ACK (no retransmit after
+  ACK), PING/PONG and BYE. CI runs this on every build.
+- **In game:** you need **two PCs** (or two machines on a LAN / Tailscale) — one hosts, one
+  joins, as above. Running two game windows on one PC is **not** supported or guaranteed
+  (one `.asi` per game process; larp/GPU constraints), and is not a substitute for the
+  two-machine test.
+
+## online.ini
+
+Live copy: `larp\mods\Kerosene\online.ini` (a template also sits at the repository root and
+in the artifact). Keys:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `name` | Your player name, shown over your character on the other PC | `Player` |
+| `host_port` | UDP port used by **Host (Port)** | `27450` |
+| `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
+| `remote_invincible` | `1`: the reproduced player takes no damage in your game | `1` |
+| `interp_delay_ms` | Receive-side interpolation delay | `100` |
+
+## Notes / known limits of the MVP
+
+- Only game build 1.0.2.1 (PE timestamp 1794606036) is targeted, like the base mod.
+- The base mod's **local** co-op (second controller, split screen) is disabled in the menu
+  and not ticked: it depends on a patched larp shared page that normal larp does not have.
+  Its code remains in `src/coop.cpp` as the reference the online reproduction is built on.
+- The rest of the Friendzone/Kerosene menu (player, vehicles, weapons, world, …) is intact
+  and works as in the base mod.
+- Real two-machine gameplay has not been hardware-verified yet; the CI-verified parts are
+  the build and the net-layer loopback test.
+
+## Credits and licence
+
+Multiplay is a derivative of Friendzone by Julio and the Kerosene contributors, built on
+Kerosene by ACDevkit and the Kerosene contributors, and on the ViceHook SDK by 0x000NULL.
+Native names/signatures come from ScriptHook VI's GTA VI NativeDB (CC BY 4.0) via ViceHook's
+`natives.h`. See `LICENSE` (MIT) and `release/THIRD-PARTY.txt` for the full credits, which
+carry their own terms. Not affiliated with Rockstar Games or Take-Two. Story mode only;
+this repository contains no game files.

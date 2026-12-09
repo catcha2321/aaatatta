@@ -1,0 +1,333 @@
+# Kerosene vehicle list: category|model name  (64-bit key = low 64 bits of MurmurHash3_x64_128(seed 0) of the
+# lower-case name, computed by the plugin). Default categories are a best guess from the names;
+# run tools/extract_models.py on your game folder for the exact archive categories.
+# Optional third column overrides the key: category|name|0x0123456789ABCDEF
+Super|cheetah2
+Super|emerus
+Super|furia
+Super|infernus2
+Super|italirsx
+Super|tempesta
+Super|thrax
+Super|zorrusso
+Sports|banshee
+Sports|buffalo
+Sports|buffalo6
+Sports|carbonizzare
+Sports|comet7
+Sports|coquette
+Sports|coquette4
+Sports|drafter
+Sports|elegy
+Sports|futo
+Sports|growler
+Sports|jugular
+Sports|neon
+Sports|paragon
+Sports|penumbra
+Sports|penumbraff
+Sports|raiden
+Sports|schafter3
+Sports|sugoi
+Sports|sultan
+Sports|vectre
+Sports|vstr
+Sports Classics|cometretro
+Sports Classics|coquette2
+Sports Classics|manana
+Sports Classics|sentinelclassic2
+Muscle|buccaneer
+Muscle|chino
+Muscle|deviant
+Muscle|dominator
+Muscle|dominator7
+Muscle|dominator9
+Muscle|dominatorclassic
+Muscle|gauntlet4
+Muscle|gauntlet5
+Muscle|hermes
+Muscle|hustler
+Muscle|impaler5
+Muscle|impaler6
+Muscle|phoenix
+Muscle|picador
+Muscle|ruiner
+Muscle|slamvan
+Muscle|stallion
+Muscle|tulip
+Muscle|tulip2
+Muscle|vamos
+Muscle|vigero3
+Coupes & Sedans|asterope2
+Coupes & Sedans|emperor
+Coupes & Sedans|fr36
+Coupes & Sedans|intruder
+Coupes & Sedans|primo
+Coupes & Sedans|schafters
+Coupes & Sedans|stanier
+Coupes & Sedans|stanier55
+Coupes & Sedans|stanierg2
+Coupes & Sedans|tailgater2
+Coupes & Sedans|willard
+Coupes & Sedans|windsor2
+Coupes & Sedans|zion2
+SUVs & Pickups|aleutian
+SUVs & Pickups|astron
+SUVs & Pickups|baller2
+SUVs & Pickups|baller8
+SUVs & Pickups|bison
+SUVs & Pickups|bison1800
+SUVs & Pickups|bison3800
+SUVs & Pickups|bison4
+SUVs & Pickups|bison900
+SUVs & Pickups|bobcatxl
+SUVs & Pickups|cavalcade3
+SUVs & Pickups|dubsta
+SUVs & Pickups|granger
+SUVs & Pickups|granger3600lx
+SUVs & Pickups|gresleyxt
+SUVs & Pickups|jubilee
+SUVs & Pickups|landstalker2
+SUVs & Pickups|patriot3
+SUVs & Pickups|rancher
+SUVs & Pickups|toros
+SUVs & Pickups|walton
+SUVs & Pickups|xls
+SUVs & Pickups|yosemite
+SUVs & Pickups|yosemite1500
+Off-Road|bfinjection4
+Off-Road|blazer4
+Off-Road|caracara4x4
+Off-Road|dominatorbuggy
+Off-Road|hellion
+Off-Road|kamacho
+Off-Road|mesa
+Off-Road|outlaw
+Off-Road|rebel
+Off-Road|riata
+Off-Road|riataclassic
+Off-Road|sandking_4dr
+Off-Road|sandkingxt
+Off-Road|verus
+Motorcycles & Bicycles|bmx
+Motorcycles & Bicycles|cliffhanger
+Motorcycles & Bicycles|cruiser
+Motorcycles & Bicycles|double
+Motorcycles & Bicycles|enduro
+Motorcycles & Bicycles|esskey
+Motorcycles & Bicycles|fcr
+Motorcycles & Bicycles|lectro
+Motorcycles & Bicycles|manchez
+Motorcycles & Bicycles|nightblade2
+Motorcycles & Bicycles|sanchez
+Motorcycles & Bicycles|scorcher
+Motorcycles & Bicycles|tribike
+Emergency & Military|ambulance
+Emergency & Military|ambulance2
+Emergency & Military|apc
+Emergency & Military|coastguard
+Emergency & Military|firetruk2
+Emergency & Military|polmav
+Emergency & Military|rhino
+Emergency & Military|riot
+Emergency & Military|stockade
+Helicopters|buzzard
+Helicopters|cargobob
+Helicopters|maverick
+Helicopters|polmav
+Helicopters|seasparrow
+Helicopters|supervolito
+Helicopters|swift
+Helicopters|valkyrie
+Helicopters|volatus
+Planes|dodo
+Planes|duster
+Planes|duster2
+Planes|jet
+Planes|jet2
+Planes|lazer
+Planes|mallard
+Planes|mammatus
+Planes|nimbus
+Planes|shamal
+Boats|airgator
+Boats|coastguard
+Boats|dinghy
+Boats|inflatableflamingo
+Boats|inflatabletowring
+Boats|kayak
+Boats|marquis
+Boats|pontoon
+Boats|seaenchantress
+Boats|seashark
+Boats|squalo
+Boats|swamp
+Industrial & Utility|airtug
+Industrial & Utility|benson
+Industrial & Utility|biff
+Industrial & Utility|bulldozer
+Industrial & Utility|caddy
+Industrial & Utility|caddy2
+Industrial & Utility|crane
+Industrial & Utility|digger
+Industrial & Utility|dump
+Industrial & Utility|flatdeck
+Industrial & Utility|forklift
+Industrial & Utility|furrowtc2350
+Industrial & Utility|golfcarthotrod
+Industrial & Utility|hauler
+Industrial & Utility|muckspreader
+Industrial & Utility|mule
+Industrial & Utility|packer
+Industrial & Utility|phantom3
+Industrial & Utility|ripley
+Industrial & Utility|rubble
+Industrial & Utility|sprayer
+Industrial & Utility|spreader
+Industrial & Utility|telehandler
+Industrial & Utility|tiptruck
+Industrial & Utility|towtruck
+Industrial & Utility|tractor2
+Vans & Buses|airbus
+Vans & Buses|boxville
+Vans & Buses|burrito
+Vans & Buses|bus2
+Vans & Buses|coach
+Vans & Buses|journey
+Vans & Buses|minivan
+Vans & Buses|rentalbus
+Vans & Buses|rumpo
+Vans & Buses|shuttle
+Vans & Buses|speedo
+Vans & Buses|taco
+Vans & Buses|youga2
+Vans & Buses|yougaxl
+Trailers & Trains|baletrailer
+Trailers & Trains|freight
+Trailers & Trains|freightcar
+Trailers & Trains|freightgrain
+Trailers & Trains|freighttrailer
+Trailers & Trains|graintrailer
+Trailers & Trains|metrotrain2
+Trailers & Trains|quadtrailer
+Trailers & Trains|tankercar
+Trailers & Trains|traileradvert
+Trailers & Trains|trailerbaggage1
+Trailers & Trains|trailerbaggage2
+Trailers & Trains|trailerboats1
+Trailers & Trains|trailerboats2
+Trailers & Trains|trailerboats3
+Trailers & Trains|trailerboats4
+Trailers & Trains|trailerboats5
+Trailers & Trains|trailerbox
+Trailers & Trains|trailercar
+Trailers & Trains|trailerfood
+Trailers & Trains|trailerfuel
+Trailers & Trains|trailergenerator
+Trailers & Trains|trailergooseneck
+Trailers & Trains|trailerjetfuel
+Trailers & Trains|trailerlivestock
+Trailers & Trains|trailermotorbike
+Trailers & Trains|trailers
+Trailers & Trains|trailersmall
+Trailers & Trains|trailersmoker
+Trailers & Trains|trailertip
+Trailers & Trains|traileruld1
+Trailers & Trains|traileruld2
+Trailers & Trains|trailerwyman
+Trailers & Trains|train
+Trailers & Trains|traincar2
+Unreleased & Uncategorised|216cstreamer
+Unreleased & Uncategorised|airmule
+Unreleased & Uncategorised|akane
+Unreleased & Uncategorised|allander
+Unreleased & Uncategorised|alvinov1
+Unreleased & Uncategorised|animus
+Unreleased & Uncategorised|aphid
+Unreleased & Uncategorised|arcturus
+Unreleased & Uncategorised|avarus
+Unreleased & Uncategorised|azure
+Unreleased & Uncategorised|bandito
+Unreleased & Uncategorised|blade500
+Unreleased & Uncategorised|blast
+Unreleased & Uncategorised|blista2
+Unreleased & Uncategorised|bogan
+Unreleased & Uncategorised|bombora
+Unreleased & Uncategorised|brigade
+Unreleased & Uncategorised|bus2_dmg
+Unreleased & Uncategorised|bus2_frag
+Unreleased & Uncategorised|calder
+Unreleased & Uncategorised|carbonrs
+Unreleased & Uncategorised|chavosxs
+Unreleased & Uncategorised|clarion
+Unreleased & Uncategorised|contender
+Unreleased & Uncategorised|crake
+Unreleased & Uncategorised|crawler
+Unreleased & Uncategorised|cretacean
+Unreleased & Uncategorised|crusher
+Unreleased & Uncategorised|cypher
+Unreleased & Uncategorised|declasse500
+Unreleased & Uncategorised|devanity
+Unreleased & Uncategorised|dibnah
+Unreleased & Uncategorised|dorado
+Unreleased & Uncategorised|dzy200
+Unreleased & Uncategorised|dzy80
+Unreleased & Uncategorised|eboost
+Unreleased & Uncategorised|erode
+Unreleased & Uncategorised|feroci
+Unreleased & Uncategorised|fortune
+Unreleased & Uncategorised|ganado
+Unreleased & Uncategorised|greta
+Unreleased & Uncategorised|grouse
+Unreleased & Uncategorised|guardiantx2
+Unreleased & Uncategorised|hemming
+Unreleased & Uncategorised|iota
+Unreleased & Uncategorised|lasso
+Unreleased & Uncategorised|lombike
+Unreleased & Uncategorised|lowline
+Unreleased & Uncategorised|lurepredator
+Unreleased & Uncategorised|mambagt
+Unreleased & Uncategorised|marshall
+Unreleased & Uncategorised|mb210
+Unreleased & Uncategorised|meritlx
+Unreleased & Uncategorised|metromule
+Unreleased & Uncategorised|mobilityscooter
+Unreleased & Uncategorised|montagne
+Unreleased & Uncategorised|montagnepu
+Unreleased & Uncategorised|montagnexl
+Unreleased & Uncategorised|moocher
+Unreleased & Uncategorised|nepa
+Unreleased & Uncategorised|nimbe
+Unreleased & Uncategorised|parkland
+Unreleased & Uncategorised|pmp700
+Unreleased & Uncategorised|pulsebike
+Unreleased & Uncategorised|ragno
+Unreleased & Uncategorised|reblagts
+Unreleased & Uncategorised|reclaimer
+Unreleased & Uncategorised|reclaimerclassic
+Unreleased & Uncategorised|rhode
+Unreleased & Uncategorised|ridgway
+Unreleased & Uncategorised|schutzen
+Unreleased & Uncategorised|seacab
+Unreleased & Uncategorised|sedna
+Unreleased & Uncategorised|sfb1000
+Unreleased & Uncategorised|shasa
+Unreleased & Uncategorised|shifter
+Unreleased & Uncategorised|skivvy
+Unreleased & Uncategorised|sovereign107
+Unreleased & Uncategorised|speeder700gt
+Unreleased & Uncategorised|spritz
+Unreleased & Uncategorised|sungrazer
+Unreleased & Uncategorised|tao
+Unreleased & Uncategorised|torlan
+Unreleased & Uncategorised|transgressor
+Unreleased & Uncategorised|trotter
+Unreleased & Uncategorised|vitello
+Unreleased & Uncategorised|vivanite
+Unreleased & Uncategorised|voyager
+Unreleased & Uncategorised|wastelander
+Unreleased & Uncategorised|wheelchair
+Unreleased & Uncategorised|woodland
+Unreleased & Uncategorised|wymankitcar
+Unreleased & Uncategorised|yakuruna
+Unreleased & Uncategorised|zombieb
