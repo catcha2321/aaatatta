@@ -42,14 +42,14 @@ traversal (use a LAN or a virtual LAN such as Tailscale), 3+ players, voice.
   (the failed key is logged to `ViceHook.log` and not retried until the peer's model
   changes). The menu's **RemotePed** row shows the ped's existence, handle, model key,
   distance and spawn state for debugging. On foot the default **Animated** movement
-  (`move_mode=0`) walks/runs the ped with `TASK_GO_TO_COORD_ANY_MEANS` — the exact
-  call the base mod's local co-op walks its second player with — towards a point
-  predicted 0.4 s ahead of the interpolated target (lead clamped to 2 m, task speed =
-  the peer's speed clamped to 1.0–3.5 m/s, reissued at most every 200 ms and only
-  when the aim point moved 0.5 m, or at once on a 1 m jump), so the gait
-  is the game's own; only an error of 1.5 m or more is corrected by direct placement
-  (`SET_ENTITY_COORDS_NO_OFFSET`, so the Z stays exact), and a stopped peer is halted
-  with a one-time task clear inside 0.4 m. The alternative **Direct Lerp** mode
+  (`move_mode=0`) is the original 0.1.0 hybrid, restored in 0.1.8: the ped
+  walks/runs itself to the interpolated target with `TASK_GO_TO_COORD_ANY_MEANS` —
+  the exact call the base mod's local co-op walks its second player with — at a
+  task speed taken from the peer's move state (walk 1.0 / run 2.0 / sprint 3.0 m/s),
+  reissued when the target moved 0.4 m or every 0.4 s; only an error over 3 m is
+  snapped, with `SET_ENTITY_COORDS_NO_OFFSET` so the Z stays exact, and a stopped
+  peer (speed under 0.15 m/s, error under 0.4 m) is halted with a one-time task
+  clear. The alternative **Direct Lerp** mode
   (`move_mode=1`) places the ped on the interpolated position every frame instead —
   exact, but it slides with no walking animation. Vehicles are placed by rotation + velocity with
   **dead reckoning** (extrapolation capped at 250 ms), snapping past 5 m of error. All
@@ -215,7 +215,7 @@ in the artifact). Keys:
 | `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `10.12.24.233` / `27450` |
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game. Effective invincibility is this OR PvP Mode off | `0` (since 0.1.5) |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
-| `move_mode` | `0`: Animated (Task) — the game walks/runs the reproduced player towards a predicted point (real gait; direct placement only corrects a drift of 1.5 m or more), `1`: Direct Lerp (placed on the interpolated position every frame; smooth and exact, but slides with no walking animation) | `0` (Animated, since 0.1.6) |
+| `move_mode` | `0`: Animated (Task) — the game walks/runs the reproduced player to the synced position (the 0.1.0 task hybrid, restored in 0.1.8; a snap only corrects a drift over 3 m), `1`: Direct Lerp (placed on the interpolated position every frame; smooth and exact, but slides with no walking animation) | `0` (Animated) |
 | `sync_time` | `1`: the client matches the host's time of day (on connect, then whenever the drift reaches a game minute) | `1` |
 | `sync_weather` | `1`: the client matches the host's weather (on connect, then whenever it changes) | `1` |
 | `pvp_mode` | `1`: players can fight and damage each other; attack animations and damage are synced | `1` |
@@ -257,7 +257,13 @@ in the artifact). Keys:
   its second player with, keeping the stop deadzone / reissue discipline on top;
   and, because the 0.1.6 field log showed the relationship-group overwrite not
   sticking (read-back unchanged), it adds the per-second group upkeep and the
-  **Force Generic Ped Model** diagnostic toggle described above. All still need a two-machine
+  **Force Generic Ped Model** diagnostic toggle described above. 0.1.8 (protocol
+  unchanged, still v3) restores the Animated on-foot movement to the 0.1.0 build's
+  implementation verbatim — in the field its gait felt the most natural — keeping
+  only three later fixes on top: the snap uses `SET_ENTITY_COORDS_NO_OFFSET`
+  (no more floating after a warp), the stop is velocity-based with a one-time
+  task clear (no more shuffling after the peer stops), and the existence watch /
+  range gating / model fallback lifecycle stays in place. All still need a two-machine
   re-check; the CI-verified parts are the build and the net-layer loopback test.
 - Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
   `move_mode=1` line (written by 0.1.3–0.1.5, when Direct Lerp was the default), the

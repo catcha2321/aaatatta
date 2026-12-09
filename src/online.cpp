@@ -24,22 +24,22 @@ namespace {
 // ---- tuning constants (Phase 1 report, section 5.4; stop/drift fixes in 0.1.1) ----------
 constexpr float kStopDeadzoneM = 0.4f;      // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only). Was 0.35 up to 0.1.5.
 constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "stopped": no go-to task, and dead reckoning uses zero velocity (foot and vehicle)
-// Animated (Task) movement: the ped walks/runs itself to a point predicted ahead
-// of the synced target, so it has a real gait; only a large error is corrected by
-// direct placement (SET_ENTITY_COORDS_NO_OFFSET, so the Z stays exact). The walk
-// task is TASK_GO_TO_COORD_ANY_MEANS, issued exactly as coop.cpp issues it for its
-// second player (and as the 0.1.0 online build did). 0.1.6 tried
-// TASK_GO_STRAIGHT_TO_COORD instead and the ped never walked in the field - it
-// stood still until the 1.5 m correction warped it - so 0.1.7 is back on ANY_MEANS,
-// with only the stop/reissue discipline of the later builds kept on top.
-constexpr double kAnimLeadSec = 0.4;        // prediction lead: target + velocity * this many seconds
-constexpr float kAnimLeadMaxM = 2.0f;       // ... with the lead distance clamped to this
-constexpr float kAnimCorrectM = 1.5f;       // horizontal error at/above this -> soft correction by direct placement, task state reset
-constexpr double kAnimReissueSec = 0.2;     // walk task: minimum spacing between reissues ...
-constexpr float kAnimReissueMoveM = 0.5f;   // ... and the predicted point must have moved at least this far
-constexpr float kAnimJumpM = 1.0f;          // predicted point jumped at least this far -> reissue at once, ignoring the spacing
-constexpr float kAnimSpeedMin = 1.0f;       // walk task speed parameter clamp (walk / jog / sprint is the value itself)
-constexpr float kAnimSpeedMax = 3.5f;
+// Animated (Task) movement: the on-foot reproduction of the original 0.1.0 build,
+// restored verbatim in 0.1.8. In the field it was the build whose gait felt most
+// natural, while the later Direct Lerp default (0.1.3) slid the ped around and
+// the predicted-point task variants (0.1.6/0.1.7) degenerated into standing
+// still between correction warps. So the walk task is TASK_GO_TO_COORD_ANY_MEANS
+// issued at the *interpolated target itself*, with the task speed taken from the
+// peer's move state, exactly as 0.1.0 (and coop.cpp for its second player) did.
+// Only three deliberate differences from 0.1.0 are kept, each marked at its site:
+//   (1) the snap places with SET_ENTITY_COORDS_NO_OFFSET instead of
+//       game::teleport, so a centre-coords Z no longer lands ~1 m high;
+//   (2) the standStill deadband is replaced by a velocity-based stop: clear the
+//       tasks once when the peer is stopped and close, heading only after that;
+//   (3) the lifecycle around it (existence watch, range gating, model fallback)
+//       is the later builds' - it is not part of this movement path.
+constexpr float kSnapDistanceM = 3.0f;      // on foot: error above this -> snap (0.1.0 value; the snap itself is NO_OFFSET now, see (1))
+constexpr double kTaskReissueSec = 0.4;     // min spacing between go-to task reissues (0.1.0 value)
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
@@ -71,7 +71,7 @@ struct Settings {
     int joinPort = 27450;
     bool remoteInvincible = false;  // extra protection on top of PvP Mode; OFF by default since 0.1.5 (was on in 0.1.4 and earlier)
     int interpDelayMs = 100;
-    int moveMode = 0;  // 0 = Animated (Task), 1 = Direct Lerp (online.ini move_mode); Animated is the default since 0.1.6 (Direct Lerp slid the ped around with no gait)
+    int moveMode = 0;  // 0 = Animated (Task), 1 = Direct Lerp (online.ini move_mode); Animated is the default (Direct Lerp slides the ped around with no gait)
     bool syncTime = true;  // client matches the host's clock (online.ini sync_time); on by default
     bool syncWeather = true;  // client matches the host's weather (online.ini sync_weather); on by default
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
@@ -1063,10 +1063,11 @@ void applyRemote(double now) {
         dropRemoteVehicle();
     }
 
-    // On-foot path. All stop/snap decisions use the *horizontal* distance, and a slow
-    // peer (velocity already zeroed by killSlowVel) can never keep the ped walking.
+    // On-foot path. The snap decision uses the full 3D error, as 0.1.0 did; the
+    // stop control below uses the horizontal error and the peer's speed.
     const Vector3 my = game::coords(g_remote);
     const float myPos[3] = {my.x, my.y, my.z};
+    const float err = dist3(myPos, cur.pos);
     const float errH = dist2D(myPos, cur.pos);
     g_dbgErrM = errH;
     const float peerSpeed = horizSpeed(cur.vel);
@@ -1113,7 +1114,7 @@ void applyRemote(double now) {
     // Direct Lerp mode (menu / move_mode=1): no tasks at all. The interpolated target
     // is placed verbatim every frame, so nothing can accumulate or wander; the target
     // itself glides at the peer's real speed - but the ped has no gait animation of
-    // its own (it slides), which is why Animated (below) is the default since 0.1.6.
+    // its own (it slides), which is why Animated (below) is the default.
     if (g_cfg.moveMode == 1) {
         if (!g_directCleared) {
             engine::ped::clearTasks(h, true);
@@ -1132,22 +1133,17 @@ void applyRemote(double now) {
     }
     g_directCleared = false;
 
-    // Animated (Task) mode (menu / move_mode=0, the default since 0.1.6; replaces the
-    // old Hybrid Task mode). The ped walks/runs itself with TASK_GO_TO_COORD_ANY_MEANS
-    // towards a point predicted ahead of the interpolated target, so its gait is the
-    // game's own. (0.1.6 used TASK_GO_STRAIGHT_TO_COORD here; in the field the ped
-    // never walked at all - see the tuning-constants comment. ANY_MEANS is the call
-    // coop.cpp's second player demonstrably walks with.) Nothing in this path writes
-    // the ped's heading or rotation per frame - the only heading writes are one-offs
-    // after a task clear (correction below, the stop branch, the attack playback) -
-    // so nothing fights the walk task while it runs.
-    // Direct placement is kept only as a soft correction for a large error, and it
-    // is NO_OFFSET: SET_ENTITY_COORDS adds a feet-based offset, so a centre-coords Z
-    // from GET_ENTITY_COORDS landed ~1 m high and the ped fell after every snap -
-    // and the fall pushed the error back over the threshold, so snap -> float ->
-    // fall cycled forever (0.1.3 field report).
-    if (errH >= kAnimCorrectM) {
+    // Animated (Task) mode (menu / move_mode=0): the 0.1.0 on-foot hybrid, restored
+    // in 0.1.8 (see the tuning-constants comment for the three deliberate
+    // differences). Below the snap threshold the ped walks/runs itself to the
+    // interpolated target with TASK_GO_TO_COORD_ANY_MEANS, so the gait and the
+    // footwork are the game's own.
+    if (err > kSnapDistanceM) {
         engine::ped::clearTasks(h, true);
+        // Difference (1): NO_OFFSET placement instead of game::teleport (which is
+        // SET_ENTITY_COORDS: a centre-coords Z landed ~1 m high and the ped fell
+        // after every snap, and the fall pushed the error back over the
+        // threshold, so snap -> float -> fall cycled forever).
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                             FALSE, FALSE, FALSE, -1.0f);
         engine::entity::setHeading(h, cur.heading);
@@ -1156,11 +1152,13 @@ void applyRemote(double now) {
         g_syncState = SyncState::Snap;
         return;
     }
-
-    // Stop deadzone: close enough AND the peer is (nearly) not moving. Clear the tasks
-    // exactly once on entering the stop, then only keep the heading aligned - issuing
-    // go-to tasks (or clearing every frame) here is what made a stopped peer's
-    // character shuffle on forever in 0.1.0.
+    ENTITY::SET_ENTITY_ROTATION(g_remote, game::vec(cur.rot[0], cur.rot[1], cur.rot[2]), 2, TRUE);
+    // Difference (2): the stop control. 0.1.0 put a timed standStill task here
+    // when the peer's move state was idle; that left the go-to task alive, so a
+    // stopped peer's character kept shuffling. Now: the peer is (nearly) not
+    // moving AND the ped is already close - clear the tasks exactly once on
+    // entering the stop, then only keep the heading aligned. While the peer is
+    // moving, nothing here clears tasks or forces the heading.
     if (peerSpeed < kStopSpeedMps && errH < kStopDeadzoneM) {
         if (!g_remoteStopped) {
             engine::ped::clearTasks(h, false);
@@ -1171,38 +1169,19 @@ void applyRemote(double now) {
         return;
     }
     g_remoteStopped = false;
-
-    // Predicted point: the interpolated target led by the peer's velocity, so the
-    // ped is always walking *towards where the peer is heading*, not chasing where
-    // they were. The lead is clamped so a fast peer cannot push the aim point far
-    // past the synced position. A peer who has stopped but is not yet inside the
-    // deadzone is walked the rest of the way to the target itself, at walk speed.
-    float predicted[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
-    float taskSpeed = 1.0f;
-    if (peerSpeed >= kStopSpeedMps) {
-        float lead = peerSpeed * float(kAnimLeadSec);
-        if (lead > kAnimLeadMaxM) lead = kAnimLeadMaxM;
-        predicted[0] += cur.vel[0] / peerSpeed * lead;
-        predicted[1] += cur.vel[1] / peerSpeed * lead;
-        taskSpeed = std::max(kAnimSpeedMin, std::min(kAnimSpeedMax, peerSpeed));
-    }
-    // Reissue sparingly: overwriting the task every frame makes the ped chase a
-    // jittering target and drift. A big jump of the predicted point reissues at
-    // once; otherwise at most every kAnimReissueSec and only for a real move.
-    const float lastIssued[3] = {g_lastTaskX, g_lastTaskY, 0};
-    const float predMoved = dist2D(lastIssued, predicted);
-    const bool jumped = g_lastTaskAt != 0 && predMoved >= kAnimJumpM;
-    const bool timed = g_lastTaskAt == 0 ||
-                       (now - g_lastTaskAt >= kAnimReissueSec && predMoved >= kAnimReissueMoveM);
-    if (jumped || timed) {
-        // The call exactly as coop.cpp issues it for its second player (and as the
-        // 0.1.0 online build did): target as a Vector3, speed in m/s (the value
-        // itself is walk / jog / sprint), no target entity, no driving style.
-        TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(predicted[0], predicted[1], predicted[2]),
-                                         taskSpeed, Entity{}, FALSE, 0, 0.f);
+    // Near: let the game walk/run there so the animation and footwork are its own.
+    // The task call, its reissue rule and the move-state speed table are 0.1.0's,
+    // unchanged (and the same call coop.cpp issues for its second player).
+    const float speed = cur.moveState == netproto::kMoveSprint ? 3.0f
+                        : cur.moveState == netproto::kMoveRun ? 2.0f
+                        : cur.moveState == netproto::kMoveWalk ? 1.0f : 2.0f;
+    const bool moved = std::fabs(cur.pos[0] - g_lastTaskX) > 0.4f || std::fabs(cur.pos[1] - g_lastTaskY) > 0.4f;
+    if (moved || now - g_lastTaskAt > kTaskReissueSec) {
+        TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
+                                         speed, Entity{}, FALSE, 0, 0.f);
         g_lastTaskAt = now;
-        g_lastTaskX = predicted[0];
-        g_lastTaskY = predicted[1];
+        g_lastTaskX = cur.pos[0];
+        g_lastTaskY = cur.pos[1];
     }
     g_syncState = SyncState::Walk;
 }
@@ -1508,7 +1487,7 @@ int buildMenu() {
                              (unsigned long long)(ex ? g_remote.a : 0),
                              (unsigned long long)want, fb.c_str(), d, st);
         })
-        .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards a point predicted ahead of the synced position, and only corrects the position directly when it drifts 1.5 m or more. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
+        .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards the synced position (the original 0.1.0 task hybrid, restored in 0.1.8), and only snaps it directly when it drifts 3 m or more. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
             g_remoteStopped = false;
