@@ -24,9 +24,14 @@ namespace {
 // ---- tuning constants (Phase 1 report, section 5.4; stop/drift fixes in 0.1.1) ----------
 constexpr float kStopDeadzoneM = 0.4f;      // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only). Was 0.35 up to 0.1.5.
 constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "stopped": no go-to task, and dead reckoning uses zero velocity (foot and vehicle)
-// Animated (Task) movement, 0.1.6: the ped walks/runs itself to a point predicted
-// ahead of the synced target, so it has a real gait; only a large error is corrected
-// by direct placement (SET_ENTITY_COORDS_NO_OFFSET, so the Z stays exact).
+// Animated (Task) movement: the ped walks/runs itself to a point predicted ahead
+// of the synced target, so it has a real gait; only a large error is corrected by
+// direct placement (SET_ENTITY_COORDS_NO_OFFSET, so the Z stays exact). The walk
+// task is TASK_GO_TO_COORD_ANY_MEANS, issued exactly as coop.cpp issues it for its
+// second player (and as the 0.1.0 online build did). 0.1.6 tried
+// TASK_GO_STRAIGHT_TO_COORD instead and the ped never walked in the field - it
+// stood still until the 1.5 m correction warped it - so 0.1.7 is back on ANY_MEANS,
+// with only the stop/reissue discipline of the later builds kept on top.
 constexpr double kAnimLeadSec = 0.4;        // prediction lead: target + velocity * this many seconds
 constexpr float kAnimLeadMaxM = 2.0f;       // ... with the lead distance clamped to this
 constexpr float kAnimCorrectM = 1.5f;       // horizontal error at/above this -> soft correction by direct placement, task state reset
@@ -52,6 +57,8 @@ constexpr int kTimeSyncThresholdSec = 60;   // client re-syncs its clock to the 
 constexpr double kAttackWindowSec = 0.4;    // PvP: while a reproduced melee attack plays, position placement pauses for this long so the fight task is not overwritten at once
 constexpr double kShotFxMinSec = 0.12;      // PvP: minimum spacing between reproduced bullet effects while the peer holds the trigger
 constexpr double kDamageAttribSec = 1.0;    // PvP: a drop in the remote ped's HP counts as ours if we were in melee/shooting within this window (when the damaged-by query has no answer)
+constexpr double kGroupRecheckSec = 1.0;    // PvP: how often the remote ped's relationship groups are re-read against the neutral target (0.1.7 group upkeep)
+constexpr double kGroupLogRepeatSec = 10.0; // PvP: while the same group drift persists, its log line repeats at most this often
 
 constexpr float kPi = 3.14159265f;
 constexpr float kTwoPi = 6.28318531f;
@@ -68,6 +75,7 @@ struct Settings {
     bool syncTime = true;  // client matches the host's clock (online.ini sync_time); on by default
     bool syncWeather = true;  // client matches the host's weather (online.ini sync_weather); on by default
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
+    bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -87,6 +95,7 @@ void loadCfg() {
         g_cfg.syncTime = ini.geti("sync_time", 1) != 0;
         g_cfg.syncWeather = ini.geti("sync_weather", 1) != 0;
         g_cfg.pvpMode = ini.geti("pvp_mode", 1) != 0;
+        g_cfg.forceGenericModel = ini.geti("force_generic_model", 0) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -108,6 +117,7 @@ void saveCfg() {
     ini.seti("sync_time", g_cfg.syncTime ? 1 : 0);
     ini.seti("sync_weather", g_cfg.syncWeather ? 1 : 0);
     ini.seti("pvp_mode", g_cfg.pvpMode ? 1 : 0);
+    ini.seti("force_generic_model", g_cfg.forceGenericModel ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -156,6 +166,13 @@ uint64_t g_remoteBuiltForKey = 0;   // peer model key the current g_remote answe
 uint64_t g_failedModelKey = 0;      // peer model key known not to load here: spawn attempts go straight to the fallback model until the peer's key changes
 uint64_t g_spawnBlockedKey = 0;     // peer model key for which even the fallback failed: no spawn attempts at all until the peer's key changes
 bool g_remoteUsingFallback = false; // g_remote was built from the local player's model because the peer's key would not load
+uint64_t g_genericModelKey = 0;     // Force Generic Ped Model: an ordinary citizen model key acquired at runtime from a nearby ped (0 = none yet)
+bool g_remoteUsingGeneric = false;  // g_remote was built from g_genericModelKey instead of the peer's model
+double g_lastGenericScanAt = 0;     // last nearby-peds scan for the generic key (throttled to 1/s)
+double g_lastGroupCheckAt = 0;      // PvP group upkeep: last periodic relationship-group re-check
+double g_lastGroupLogAt = 0;        // PvP group upkeep: when the current drift was last logged
+uint32_t g_lastGroupDriftSide = 0, g_lastGroupDriftHome = 0;  // PvP group upkeep: the drift values last logged (0/0 = no drift tracked)
+bool g_lastGroupDriftStuck = false; // PvP group upkeep: the last logged drift did not take the re-apply
 bool g_remoteOutOfRange = false;    // peer is outside spawn range: no ped/vehicle is kept (blip only)
 
 // RemotePed debug state for the menu's RemotePed row, maintained by the lifecycle,
@@ -279,10 +296,20 @@ void smoothHeading(const engine::Handle& h, Ped p, float targetHeading) {
 // and relationTo values are logged so a field test can tell: if the ped's original
 // group already equals the local player's group, the group overwrite is the fix;
 // if it still cannot be targeted with a neutral group, the lock lives elsewhere.
+//
+// 0.1.7 field log: the unlock line showed the read-back *unchanged* by the sets
+// (group 0xA448EF1C -> 0xA448EF1C, relationTo(player) 2 -> 2, while the player's
+// own group is 0x6F0783F5 = joaat("PLAYER") and the target is 0x02B8FA80 =
+// joaat("CIVMALE")). So either the game restores the ped's group after the fact,
+// or the set does not take on this ped at all. maintainPvpGroups() below re-checks
+// every second to separate the two, and the Force Generic Ped Model menu toggle
+// separates "the model carries the lock" from "the lock is not about the model".
+uint32_t neutralGroup() { return util::joaat("CIVMALE"); }
+
 void applyPvpUnlock(Ped p) {
     const engine::Handle h = toHandle(p), me = toHandle(game::me());
     const bool haveMe = game::exists(game::me());
-    const uint32_t neutral = util::joaat("CIVMALE");
+    const uint32_t neutral = neutralGroup();
     const uint32_t groupBefore = engine::ped::side(h);
     const uint32_t homeBefore = engine::ped::homeSide(h);
     const int relBefore = haveMe ? engine::ped::relationTo(h, me) : -999;
@@ -297,6 +324,51 @@ void applyPvpUnlock(Ped p) {
               groupBefore, engine::ped::side(h), homeBefore, engine::ped::homeSide(h),
               relBefore, haveMe ? engine::ped::relationTo(h, me) : -999,
               haveMe ? engine::ped::side(me) : 0);
+}
+
+// PvP group upkeep (0.1.7): while PvP is on and the reproduced ped exists, re-read
+// its relationship groups once a second. On drift from the neutral target,
+// re-apply and read back *in the same tick*: if that read-back already shows the
+// target, the value seen at the next check tells whether the game restored the
+// group in between; if the read-back never shows the target, the set itself does
+// not take on this ped. Logging is deliberately sparse: a line is written when a
+// *new* drift value is seen or the stuck state changes, and while the same drift
+// persists it repeats at most every kGroupLogRepeatSec - a game that restores the
+// group every frame must not spam ViceHook.log once a second forever.
+void maintainPvpGroups(double now) {
+    if (!g_cfg.pvpMode || !game::exists(g_remote)) return;
+    if (now - g_lastGroupCheckAt < kGroupRecheckSec) return;
+    g_lastGroupCheckAt = now;
+    const engine::Handle h = toHandle(g_remote);
+    const uint32_t target = neutralGroup();
+    const uint32_t side = engine::ped::side(h);
+    const uint32_t home = engine::ped::homeSide(h);
+    if (side == target && home == target) {
+        if (g_lastGroupDriftSide || g_lastGroupDriftHome) {
+            util::log("online: pvp group upkeep: groups are at the neutral target 0x%08X again", target);
+            g_lastGroupDriftSide = g_lastGroupDriftHome = 0;
+            g_lastGroupDriftStuck = false;
+        }
+        return;
+    }
+    engine::ped::setSide(h, target);
+    engine::ped::setHomeSide(h, target);
+    const uint32_t side2 = engine::ped::side(h);
+    const uint32_t home2 = engine::ped::homeSide(h);
+    const bool stuck = side2 != target || home2 != target;
+    const bool newDrift = side != g_lastGroupDriftSide || home != g_lastGroupDriftHome ||
+                          stuck != g_lastGroupDriftStuck;
+    if (newDrift || now - g_lastGroupLogAt >= kGroupLogRepeatSec) {
+        util::log("online: pvp group upkeep: drift side 0x%08X home 0x%08X (target 0x%08X); "
+                  "re-applied, read back side 0x%08X home 0x%08X - %s",
+                  side, home, target, side2, home2,
+                  stuck ? "the set does not stick on this ped"
+                        : "the re-apply took, so the game had restored it");
+        g_lastGroupLogAt = now;
+        g_lastGroupDriftSide = side;
+        g_lastGroupDriftHome = home;
+        g_lastGroupDriftStuck = stuck;
+    }
 }
 
 // ---- remote entity lifecycle ---------------------------------------------------------------
@@ -342,6 +414,9 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_remoteModel = 0;
     g_remoteBuiltForKey = 0;
     g_remoteUsingFallback = false;
+    g_remoteUsingGeneric = false;
+    g_lastGroupDriftSide = g_lastGroupDriftHome = 0;
+    g_lastGroupDriftStuck = false;
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
     g_remoteWeapon = 0;
@@ -375,6 +450,9 @@ void deleteRemotePedOnly() {
     g_remoteModel = 0;
     g_remoteBuiltForKey = 0;
     g_remoteUsingFallback = false;
+    g_remoteUsingGeneric = false;
+    g_lastGroupDriftSide = g_lastGroupDriftHome = 0;
+    g_lastGroupDriftStuck = false;
     g_remoteWeapon = 0;
     g_remoteStopped = false;
     g_directCleared = false;
@@ -425,26 +503,46 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         }
     }
     const bool knownBad = g_failedModelKey == key;
+    // Force Generic Ped Model (0.1.7): while the toggle is on and a citizen model
+    // key has been acquired, the ped is built from that key instead of the peer's.
+    const uint64_t genericKey =
+        (g_cfg.forceGenericModel && g_genericModelKey && g_genericModelKey != key) ? g_genericModelKey : 0;
     g_remoteSpawnBusy = true;
     g_remoteState = RemoteState::Spawning;
     const Vector3 pos = game::vec(s.pos[0], s.pos[1], s.pos[2]);
     const float heading = s.heading;
     const bool replacing = game::exists(g_remote);
     Ped old = g_remote;
-    if (!jobs::post("Online: remote player", [key, fallbackKey, knownBad, pos, heading, replacing, old]() mutable {
+    if (!jobs::post("Online: remote player", [key, fallbackKey, genericKey, knownBad, pos, heading, replacing, old]() mutable {
         if (replacing && game::exists(old)) game::deleteEntity(old);
         uint64_t useKey = key;
         bool fallback = false;
-        if (knownBad) {
-            fallback = true;
-            useKey = fallbackKey;
-        } else if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsPed(key)) {
-            game::releaseModel(key);
-            g_failedModelKey = key;
-            util::log("online: remote ped model 0x%016llX failed to load within %d ms (or is not a ped); falling back to the local player's model",
-                      (unsigned long long)key, kModelLoadTimeoutMs);
-            fallback = true;
-            useKey = fallbackKey;
+        bool generic = false;
+        if (genericKey) {
+            // The citizen model belongs to a ped already walking around in this
+            // game, so it is loaded by definition; if it still will not load, fall
+            // through to the peer's model (and its own fallback) below.
+            if (game::loadModel(genericKey, kModelLoadTimeoutMs) && game::modelIsPed(genericKey)) {
+                useKey = genericKey;
+                generic = true;
+            } else {
+                game::releaseModel(genericKey);
+                util::log("online: generic model 0x%016llX would not load; using the peer's model",
+                          (unsigned long long)genericKey);
+            }
+        }
+        if (!generic) {
+            if (knownBad) {
+                fallback = true;
+                useKey = fallbackKey;
+            } else if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsPed(key)) {
+                game::releaseModel(key);
+                g_failedModelKey = key;
+                util::log("online: remote ped model 0x%016llX failed to load within %d ms (or is not a ped); falling back to the local player's model",
+                          (unsigned long long)key, kModelLoadTimeoutMs);
+                fallback = true;
+                useKey = fallbackKey;
+            }
         }
         if (fallback) {
             if (!useKey || useKey == key || !game::loadModel(useKey, kModelLoadTimeoutMs) ||
@@ -475,6 +573,7 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_remoteModel = useKey;
         g_remoteBuiltForKey = key;
         g_remoteUsingFallback = fallback;
+        g_remoteUsingGeneric = generic;
         g_remoteState = fallback ? RemoteState::Fallback : RemoteState::Ok;
         g_remoteWeapon = 0;
         g_remoteStopped = false;
@@ -485,10 +584,36 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_peerMeleeWas = false;
         removeBlip();  // re-attach to the new ped on the next tick
         util::log("online: remote player spawned (model 0x%016llX%s)", (unsigned long long)useKey,
-                  fallback ? ", fallback for the peer's model" : "");
+                  generic ? ", generic (Force Generic Ped Model)"
+                          : fallback ? ", fallback for the peer's model" : "");
     })) {
         g_remoteSpawnBusy = false;  // job queue full: try again next tick
         g_remoteState = RemoteState::None;
+    }
+}
+
+// Force Generic Ped Model (0.1.7): while the toggle is on, find an ordinary citizen
+// model to build the remote ped from. The key is never guessed - it is read at
+// runtime from a real NPC nearby (game::nearbyPeds excludes the local player and
+// player peds; our own reproduction and any ped already using the peer's model are
+// skipped, since reusing either would defeat the test). Scans are throttled to
+// once a second and stop once a key is cached. Until then the peer's own model is
+// used; the moment a key is acquired, a ped built from the peer's model is rebuilt
+// from the citizen model, so the toggle takes effect mid-session.
+void acquireGenericModel(double now) {
+    if (!g_cfg.forceGenericModel || g_genericModelKey) return;
+    if (now - g_lastGenericScanAt < 1.0) return;
+    g_lastGenericScanAt = now;
+    const uint64_t peerKey = g_snapLast.valid ? g_snapLast.s.pedModelKey : 0;
+    for (const Ped& p : game::nearbyPeds(60.f, 32)) {
+        if (!game::exists(p) || p == g_remote) continue;
+        const uint64_t k = game::modelOf(p);
+        if (!k || k == peerKey) continue;
+        g_genericModelKey = k;
+        util::log("online: Force Generic Ped Model: citizen model 0x%016llX acquired from a nearby ped",
+                  (unsigned long long)k);
+        if (game::exists(g_remote) && !g_remoteUsingGeneric) deleteRemotePedOnly();
+        return;
     }
 }
 
@@ -1008,10 +1133,14 @@ void applyRemote(double now) {
     g_directCleared = false;
 
     // Animated (Task) mode (menu / move_mode=0, the default since 0.1.6; replaces the
-    // old Hybrid Task mode). The ped walks/runs itself with TASK_GO_STRAIGHT_TO_COORD
-    // - straight-line, so it does not pathfind around obstacles and wander off the
-    // synced path the way TASK_GO_TO_COORD_ANY_MEANS could - towards a point
-    // predicted ahead of the interpolated target, so its gait is the game's own.
+    // old Hybrid Task mode). The ped walks/runs itself with TASK_GO_TO_COORD_ANY_MEANS
+    // towards a point predicted ahead of the interpolated target, so its gait is the
+    // game's own. (0.1.6 used TASK_GO_STRAIGHT_TO_COORD here; in the field the ped
+    // never walked at all - see the tuning-constants comment. ANY_MEANS is the call
+    // coop.cpp's second player demonstrably walks with.) Nothing in this path writes
+    // the ped's heading or rotation per frame - the only heading writes are one-offs
+    // after a task clear (correction below, the stop branch, the attack playback) -
+    // so nothing fights the walk task while it runs.
     // Direct placement is kept only as a soft correction for a large error, and it
     // is NO_OFFSET: SET_ENTITY_COORDS adds a feet-based offset, so a centre-coords Z
     // from GET_ENTITY_COORDS landed ~1 m high and the ped fell after every snap -
@@ -1066,10 +1195,11 @@ void applyRemote(double now) {
     const bool timed = g_lastTaskAt == 0 ||
                        (now - g_lastTaskAt >= kAnimReissueSec && predMoved >= kAnimReissueMoveM);
     if (jumped || timed) {
-        // Argument pattern as in lab.cpp's walk test: speed in m/s (the value itself
-        // is walk / jog / sprint), a long task timeout, 0.5 m stopping range.
-        TASK::TASK_GO_STRAIGHT_TO_COORD(g_remote, predicted[0], predicted[1], predicted[2],
-                                        taskSpeed, Any(20000), 0, Any(0), 0.5f, 0.f, 0);
+        // The call exactly as coop.cpp issues it for its second player (and as the
+        // 0.1.0 online build did): target as a Vector3, speed in m/s (the value
+        // itself is walk / jog / sprint), no target entity, no driving style.
+        TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(predicted[0], predicted[1], predicted[2]),
+                                         taskSpeed, Entity{}, FALSE, 0, 0.f);
         g_lastTaskAt = now;
         g_lastTaskX = predicted[0];
         g_lastTaskY = predicted[1];
@@ -1371,6 +1501,8 @@ int buildMenu() {
             std::string fb;
             if (g_remoteUsingFallback && ex)
                 fb = util::fmt(" (fallback model 0x%016llX)", (unsigned long long)g_remoteModel);
+            else if (g_remoteUsingGeneric && ex)
+                fb = util::fmt(" (generic model 0x%016llX)", (unsigned long long)g_remoteModel);
             return util::fmt("%s | handle %llu | model 0x%016llX%s | %.0f m | %s",
                              ex ? "exists" : "missing",
                              (unsigned long long)(ex ? g_remote.a : 0),
@@ -1395,6 +1527,10 @@ int buildMenu() {
             // Side and invincibility are set at spawn time, so rebuild the ped to be
             // sure the new mode is what the game actually runs.
             if (game::exists(g_remote)) deleteRemotePedOnly();
+        })
+        .toggle("Force Generic Ped Model", &g_cfg.forceGenericModel, "Test aid for the PvP target-lock problem: build the other player's character from an ordinary citizen model picked up from a nearby NPC, instead of the model they actually use. If they become targetable with this on, the lock belongs to their model (e.g. a protagonist model like Jason/Lucia); if nothing changes, the lock is not about the model. Changing this rebuilds the other player's character. Off by default.", [] {
+            saveCfg();
+            if (game::exists(g_remote)) deleteRemotePedOnly();  // rebuild with the new model choice
         })
         .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "Extra protection: the other player's character takes no damage in your game even with PvP Mode on. Off by default (and PvP Mode off also makes it invincible).", [] {
             saveCfg();
@@ -1452,8 +1588,10 @@ void tick(double now) {
             net::sendPing(g_pingSentTick);
             g_lastPingSentAt = now;
         }
+        acquireGenericModel(now);
         updateRemoteLifecycle(now);
         applyRemote(now);
+        maintainPvpGroups(now);
         trackRemoteDamage(now);
         drawRemoteMarkers();
     }

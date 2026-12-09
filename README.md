@@ -42,9 +42,11 @@ traversal (use a LAN or a virtual LAN such as Tailscale), 3+ players, voice.
   (the failed key is logged to `ViceHook.log` and not retried until the peer's model
   changes). The menu's **RemotePed** row shows the ped's existence, handle, model key,
   distance and spawn state for debugging. On foot the default **Animated** movement
-  (`move_mode=0`) walks/runs the ped with `TASK_GO_STRAIGHT_TO_COORD` towards a point
+  (`move_mode=0`) walks/runs the ped with `TASK_GO_TO_COORD_ANY_MEANS` — the exact
+  call the base mod's local co-op walks its second player with — towards a point
   predicted 0.4 s ahead of the interpolated target (lead clamped to 2 m, task speed =
-  the peer's speed clamped to 1.0–3.5 m/s, reissued at most every 200 ms), so the gait
+  the peer's speed clamped to 1.0–3.5 m/s, reissued at most every 200 ms and only
+  when the aim point moved 0.5 m, or at once on a 1 m jump), so the gait
   is the game's own; only an error of 1.5 m or more is corrected by direct placement
   (`SET_ENTITY_COORDS_NO_OFFSET`, so the Z stays exact), and a stopped peer is halted
   with a one-time task clear inside 0.4 m. The alternative **Direct Lerp** mode
@@ -169,6 +171,24 @@ from code; if the log shows the ped's original group already equalled yours, the
 overwrite above is the fix — if it still cannot be targeted with a neutral group,
 check that log line and report it.
 
+The 0.1.6 field test did report back: the unlock log showed the group read-back
+*unchanged* by the overwrite (the ped kept its own group, neither yours nor
+`CIVMALE`), so since 0.1.7 the groups are also **re-checked every second** while
+PvP is on: on drift from `CIVMALE` they are re-applied and read back in the same
+tick, logged as `online: pvp group upkeep: ...` — sparingly (a new drift value, a
+change in whether the set sticks, then at most every 10 s). The read-back wording
+separates the two remaining explanations: "the re-apply took, so the game had
+restored it" versus "the set does not stick on this ped".
+
+For the model question there is a dedicated test switch, **Force Generic Ped
+Model** (menu, off by default, `force_generic_model`): while it is on, the other
+player's character is built from an **ordinary citizen model** instead of the
+model they actually use. The citizen key is never guessed — it is read at runtime
+from a real NPC near you once you are connected (and logged to `ViceHook.log`).
+If the other player becomes targetable with this on, the lock belongs to their
+model (e.g. a protagonist model); if nothing changes, the lock is not about the
+model. It is a diagnostic aid, not a gameplay feature.
+
 ## Testing
 
 - **Net layer only (one PC, no game):** `tests\netloop\build_net_test.bat` builds
@@ -199,6 +219,7 @@ in the artifact). Keys:
 | `sync_time` | `1`: the client matches the host's time of day (on connect, then whenever the drift reaches a game minute) | `1` |
 | `sync_weather` | `1`: the client matches the host's weather (on connect, then whenever it changes) | `1` |
 | `pvp_mode` | `1`: players can fight and damage each other; attack animations and damage are synced | `1` |
+| `force_generic_model` | `1`: test aid — build the other player's character from an ordinary citizen model found nearby instead of their actual model (isolates a model-specific target lock, e.g. protagonist models) | `0` |
 
 ## Notes / known limits of the MVP
 
@@ -229,7 +250,14 @@ in the artifact). Keys:
   new **Animated (Task)** mode as the default — the ped walks/runs with its own gait
   to a predicted point instead of sliding under per-frame placement — and adds the
   PvP friendly-lock washout described above (a field test had shown the other player
-  stuck as an untargetable friendly). All still need a two-machine
+  stuck as an untargetable friendly). 0.1.7 (protocol unchanged, still v3) reverts
+  the Animated walk task from `TASK_GO_STRAIGHT_TO_COORD` — which never moved the
+  ped in the field, leaving it standing still until the 1.5 m correction warped it —
+  back to `TASK_GO_TO_COORD_ANY_MEANS`, the call the base mod's local co-op walks
+  its second player with, keeping the stop deadzone / reissue discipline on top;
+  and, because the 0.1.6 field log showed the relationship-group overwrite not
+  sticking (read-back unchanged), it adds the per-second group upkeep and the
+  **Force Generic Ped Model** diagnostic toggle described above. All still need a two-machine
   re-check; the CI-verified parts are the build and the net-layer loopback test.
 - Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
   `move_mode=1` line (written by 0.1.3–0.1.5, when Direct Lerp was the default), the
