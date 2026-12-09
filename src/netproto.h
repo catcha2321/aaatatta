@@ -8,7 +8,8 @@
 //   HELLO:   client -> host, player name (join attempt; retransmitted until WELCOME)
 //   WELCOME: host -> client, sessionId + host name + host ped model key
 //   SNAPSHOT: both ways, 20 Hz, latest-only (older seq is dropped); carries the
-//             sender's game clock (v2) for host-authoritative time sync
+//             sender's game clock (v2) for host-authoritative time sync, and the
+//             sender's weather + combat state (v3)
 //   EVENT:   both ways, reliable: ACK + retransmit, at most 3 tries (see net.cpp)
 //   ACK:     acknowledges an EVENT seq
 //   PING:    carries the sender's tick counter; the peer echoes it back as PONG
@@ -22,7 +23,7 @@
 namespace netproto {
 
 constexpr uint32_t kMagic = 0x314D504Du;  // 'MPM1' as little-endian bytes M,P,M,1
-constexpr uint16_t kVersion = 2;          // v2 (0.1.4): Snapshot carries the sender's clock
+constexpr uint16_t kVersion = 3;          // v3 (0.1.5): Snapshot carries weather + combat state; EVENT Damage
 constexpr size_t kMaxName = 32;           // bytes of UTF-8, not counting the NUL we add locally
 constexpr size_t kMaxPacket = 512;        // every packet type fits well inside this
 
@@ -43,6 +44,7 @@ enum class EventKind : uint32_t {
     ExitVehicle = 3,
     Respawned = 4,
     Bye = 5,
+    Damage = 6,         // a = HP damage the sender dealt to the receiver's player (PvP)
 };
 
 // Snapshot flags (Snapshot::flags).
@@ -52,6 +54,11 @@ constexpr uint8_t kFlagInAir = 1 << 2;
 constexpr uint8_t kFlagRagdoll = 1 << 3;
 constexpr uint8_t kFlagSwimming = 1 << 4;
 constexpr uint8_t kFlagClockValid = 1 << 5;  // Snapshot::clockSecOfDay holds the sender's game clock
+constexpr uint8_t kFlagWeatherValid = 1 << 6;  // Snapshot::weatherHash holds the sender's weather
+
+// Snapshot::combatFlags (PvP attack state of the sender's own ped).
+constexpr uint8_t kCombatMelee = 1 << 0;     // IS_PED_IN_MELEE_COMBAT
+constexpr uint8_t kCombatShooting = 1 << 1;  // IS_PED_SHOOTING
 
 // Snapshot::moveState.
 constexpr uint8_t kMoveIdle = 0;
@@ -92,7 +99,7 @@ struct Snapshot {
     uint8_t flags = 0;        // kFlag*
     uint8_t moveState = 0;    // kMove*
     int8_t seat = 0;          // valid when flags & kFlagInVehicle: -1 driver, 0.. passengers
-    uint8_t reserved = 0;
+    uint8_t combatFlags = 0;  // kCombat* (was the reserved byte before protocol v3)
     // Vehicle block: valid only when flags & kFlagInVehicle.
     uint64_t vehModelKey = 0;
     float vehPos[3] = {};
@@ -104,6 +111,10 @@ struct Snapshot {
     // (see online.cpp, time sync). Both sides send it; only the client applies it.
     // uint32_t, not uint16_t: a day has 86400 seconds, which does not fit in 16 bits.
     uint32_t clockSecOfDay = 0;
+    // Weather of the sender (protocol v3): the weather type hash name, valid when
+    // flags & kFlagWeatherValid. The host is the authority, like the clock: the
+    // client applies it on connect and whenever it changes (see online.cpp).
+    uint32_t weatherHash = 0;
 };
 
 struct Event {
@@ -125,7 +136,7 @@ struct PingPong {
 #pragma pack(pop)
 
 static_assert(sizeof(Header) == 16, "wire header size");
-static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 4, "wire snapshot size");
+static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 4 + 4, "wire snapshot size");
 static_assert(sizeof(Hello) == 16 + 32 + 8, "wire hello size");
 static_assert(sizeof(Welcome) == 16 + 32 + 8, "wire welcome size");
 static_assert(sizeof(Event) == 16 + 4 + 8 + 8, "wire event size");

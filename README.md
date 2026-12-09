@@ -126,14 +126,33 @@ re-syncs only when the drift reaches a game minute (never per frame, so shadows 
 lighting don't flicker). The host never takes the client's clock. Turn it off with
 **Online Co-op → Sync Time** (on by default, `sync_time` in `online.ini`).
 
+**Weather:** also host-authoritative, the same way. Snapshots carry the sender's
+weather, and the client applies the host's weather on connect and whenever it changes
+(never per frame). Turn it off with **Online Co-op → Sync Weather** (on by default,
+`sync_weather` in `online.ini`).
+
+**PvP:** on by default (**Online Co-op → PvP Mode**, `pvp_mode` in `online.ini`). With
+PvP on, the other player's character is a normal, damageable ped in your game (it does
+not join your relationship group), its attack animations are played back when its owner
+fights (melee swings via the game's combat task, gunfire as a visual bullet effect), and
+damage *you* deal to it is sent to the other player as a reliable event and applied to
+their own player - environmental damage (traffic, falls, NPCs) is not forwarded. Turn
+PvP off and the character is friendly and invincible again. The separate **Remote
+Player Invincible** toggle (off by default, `remote_invincible`) adds invincibility on
+top: the reproduced player is invincible exactly when that toggle is on *or* PvP Mode
+is off. Note there is no forced hit-reaction/ragdoll on the receiving side - this build's
+native list has no `SET_PED_TO_RAGDOLL`-style native - so a synced hit only changes
+health.
+
 ## Testing
 
 - **Net layer only (one PC, no game):** `tests\netloop\build_net_test.bat` builds
   `build\net_test.exe` from `src\net.cpp` + `tests\netloop\net_test.cpp` and runs it. One
   endpoint is the real net layer as a client; the other is a hand-rolled raw-socket host in
   the same process. It verifies the HELLO→WELCOME handshake, session adoption, snapshot
-  sequence numbers both ways (stale sequences are dropped), EVENT/ACK (no retransmit after
-  ACK), PING/PONG and BYE. CI runs this on every build.
+  sequence numbers both ways (stale sequences are dropped), the clock / weather / combat
+  snapshot fields, EVENT/ACK (no retransmit after ACK), the Damage EVENT, PING/PONG and
+  BYE. CI runs this on every build.
 - **In game:** you need **two PCs** (or two machines on a LAN / Tailscale) — one hosts, one
   joins, as above. Running two game windows on one PC is **not** supported or guaranteed
   (one `.asi` per game process; larp/GPU constraints), and is not a substitute for the
@@ -149,10 +168,12 @@ in the artifact). Keys:
 | `name` | Your player name, shown over your character on the other PC | `Player` |
 | `host_port` | UDP port used by **Host (Port)** | `27450` |
 | `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
-| `remote_invincible` | `1`: the reproduced player takes no damage in your game | `1` |
+| `remote_invincible` | `1`: the reproduced player takes no damage in your game. Effective invincibility is this OR PvP Mode off | `0` (since 0.1.5) |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
 | `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the interpolated position every frame; no walking animation, but the position itself glides at the peer's real speed) | `1` (Direct Lerp, since 0.1.3) |
 | `sync_time` | `1`: the client matches the host's time of day (on connect, then whenever the drift reaches a game minute) | `1` |
+| `sync_weather` | `1`: the client matches the host's weather (on connect, then whenever it changes) | `1` |
+| `pvp_mode` | `1`: players can fight and damage each other; attack animations and damage are synced | `1` |
 
 ## Notes / known limits of the MVP
 
@@ -175,7 +196,11 @@ in the artifact). Keys:
   the default movement mode. 0.1.4 adds host-authoritative time-of-day sync (protocol
   v2: snapshots carry the sender's clock; the client syncs on connect and re-syncs at
   60 game-seconds of drift; **both sides must run 0.1.4+** - the protocol version
-  changed, so a 0.1.3 client cannot join a 0.1.4 host). All still need a two-machine
+  changed, so a 0.1.3 client cannot join a 0.1.4 host). 0.1.5 adds host-authoritative
+  weather sync and PvP (attack-animation playback and damage sync; PvP Mode on and
+  Remote Player Invincible off by default), and raises the protocol to **v3 -
+  both sides must run 0.1.5**; a 0.1.4-or-older build cannot join a 0.1.5 session.
+  All still need a two-machine
   re-check; the CI-verified parts are the build and the net-layer loopback test.
 - Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
   `move_mode=0` line (written by 0.1.2 or earlier), the new Direct Lerp default does

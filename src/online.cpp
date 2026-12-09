@@ -7,8 +7,9 @@
 // this file only exchanges plain netproto structs with it.
 //
 // Deliberately NOT done in the MVP (Phase 1 report, sections 3.2 / 5.1): the local co-op
-// (coop.cpp) is not ticked and not linked from the menu, shooting / damage sync, NPC and
-// traffic sync, mission sync, riding in the *local* player's vehicle as a passenger.
+// (coop.cpp) is not ticked and not linked from the menu, NPC and traffic sync, mission
+// sync, riding in the *local* player's vehicle as a passenger. (Attack motion and PvP
+// damage sync were added in 0.1.5 - see the PvP section below.)
 #include "kerosene.h"
 #include "net.h"
 
@@ -42,6 +43,9 @@ constexpr float kLostBelowTargetM = 50.0f;  // ped exists but this far below the
 constexpr int kModelLoadTimeoutMs = 2000;   // REQUEST_MODEL wait before giving up / falling back (was 6000 in 0.1.1 and earlier)
 constexpr double kRespawnFreshSec = 2.0;    // auto-respawn only while the newest snapshot is at most this old
 constexpr int kTimeSyncThresholdSec = 60;   // client re-syncs its clock to the host only when the drift reaches this many game seconds (the connect-time sync is unconditional)
+constexpr double kAttackWindowSec = 0.4;    // PvP: while a reproduced melee attack plays, position placement pauses for this long so the fight task is not overwritten at once
+constexpr double kShotFxMinSec = 0.12;      // PvP: minimum spacing between reproduced bullet effects while the peer holds the trigger
+constexpr double kDamageAttribSec = 1.0;    // PvP: a drop in the remote ped's HP counts as ours if we were in melee/shooting within this window (when the damaged-by query has no answer)
 
 constexpr float kPi = 3.14159265f;
 constexpr float kTwoPi = 6.28318531f;
@@ -52,10 +56,12 @@ struct Settings {
     int hostPort = 27450;
     std::string joinIp = "127.0.0.1";
     int joinPort = 27450;
-    bool remoteInvincible = true;
+    bool remoteInvincible = false;  // extra protection on top of PvP Mode; OFF by default since 0.1.5 (was on in 0.1.4 and earlier)
     int interpDelayMs = 100;
     int moveMode = 1;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode); Direct is the default since 0.1.3 (Hybrid stuttered on real hardware)
     bool syncTime = true;  // client matches the host's clock (online.ini sync_time); on by default
+    bool syncWeather = true;  // client matches the host's weather (online.ini sync_weather); on by default
+    bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -69,10 +75,12 @@ void loadCfg() {
         g_cfg.hostPort = ini.geti("host_port", g_cfg.hostPort);
         g_cfg.joinIp = ini.get("join_ip", g_cfg.joinIp);
         g_cfg.joinPort = ini.geti("join_port", g_cfg.joinPort);
-        g_cfg.remoteInvincible = ini.geti("remote_invincible", 1) != 0;
+        g_cfg.remoteInvincible = ini.geti("remote_invincible", 0) != 0;
         g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
         g_cfg.moveMode = ini.geti("move_mode", 1) != 0 ? 1 : 0;
         g_cfg.syncTime = ini.geti("sync_time", 1) != 0;
+        g_cfg.syncWeather = ini.geti("sync_weather", 1) != 0;
+        g_cfg.pvpMode = ini.geti("pvp_mode", 1) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -92,6 +100,8 @@ void saveCfg() {
     ini.seti("interp_delay_ms", g_cfg.interpDelayMs);
     ini.seti("move_mode", g_cfg.moveMode);
     ini.seti("sync_time", g_cfg.syncTime ? 1 : 0);
+    ini.seti("sync_weather", g_cfg.syncWeather ? 1 : 0);
+    ini.seti("pvp_mode", g_cfg.pvpMode ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -108,6 +118,16 @@ double g_lastHelloAt = 0;
 bool g_warned = false;
 bool g_isHost = false;         // this side's role in the session; the host's game clock is the authority
 bool g_clockSynced = false;    // client only: the unconditional connect-time clock sync has been applied
+bool g_weatherSynced = false;  // client only: the connect-time weather apply has happened
+uint32_t g_weatherApplied = 0; // last weather hash this client applied from the host
+
+// PvP state (0.1.5).
+bool g_peerMeleeWas = false;    // peer's melee flag on the previous applied snapshot (rising edge = attack start)
+double g_attackUntil = 0;       // while util::now() < this, a reproduced melee attack is playing: no position placement
+bool g_attackActive = false;    // a fight task was issued for the current attack window
+double g_lastShotFxAt = 0;      // last reproduced bullet effect (throttle)
+double g_lastLocalAttackAt = 0; // last time the *local* player was in melee combat / shooting (damage attribution)
+int g_remoteLastHp = -1;        // HP of the reproduced ped as last tracked; -1 = not tracking (reset on (re)spawn)
 int g_pingMs = -1;             // last measured RTT, -1 unknown
 uint32_t g_pingSentTick = 0;   // GET_GAME_TIMER value carried by the last PING
 
@@ -149,8 +169,12 @@ const char* remoteStateName() {
     }
 }
 
+// The reproduced ped is damageable exactly when PvP is on and the separate
+// invincible setting is off. With PvP off the peer is friendly scenery again.
+bool effectiveInvincible() { return g_cfg.remoteInvincible || !g_cfg.pvpMode; }
+
 // Debug values for the Status menu row, written by applyRemote()/pollNet() every tick.
-enum class SyncState { Idle, Walk, Snap, Direct, Vehicle };
+enum class SyncState { Idle, Walk, Snap, Direct, Vehicle, Attack };
 SyncState g_syncState = SyncState::Idle;
 float g_dbgErrM = 0;         // horizontal distance: reproduced ped vs interpolated target
 float g_dbgPeerSpeed = 0;    // peer's horizontal speed from the newest snapshot (m/s)
@@ -160,6 +184,7 @@ const char* syncStateName() {
     case SyncState::Snap: return "Snap";
     case SyncState::Direct: return "Direct";
     case SyncState::Vehicle: return "Vehicle";
+    case SyncState::Attack: return "Attack";
     default: return "Idle";
     }
 }
@@ -230,7 +255,12 @@ void setupRemotePed(Ped p) {
     // coop.cpp setUp(), with "ours" always true: the remote ped is always one we made.
     const engine::Handle h = toHandle(p), me = toHandle(game::me());
     engine::entity::keep(h);
-    engine::ped::setSide(h, engine::ped::side(me));
+    // Side: with PvP off the ped joins the local player's relationship group, so the
+    // game treats it as a friendly (the 0.1.4 behaviour). With PvP on it keeps its
+    // model's own group, so the two players can target and hit each other normally.
+    // stripLaw is not a relationship setting - it only stops police/guard models from
+    // running law behaviour - so it stays in both modes.
+    if (!g_cfg.pvpMode) engine::ped::setSide(h, engine::ped::side(me));
     engine::ped::stripLaw(h);
     engine::entity::setHealth(h, 400);
     ENTITY::SET_ENTITY_VISIBLE(p, TRUE);
@@ -238,7 +268,7 @@ void setupRemotePed(Ped p) {
     ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
     ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
     engine::ped::ignoreEvents(h);
-    engine::entity::setInvincible(h, g_cfg.remoteInvincible);
+    engine::entity::setInvincible(h, effectiveInvincible());
     engine::ped::clearTasks(h, false);
 }
 
@@ -263,6 +293,9 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_remoteStopped = false;
     g_directCleared = false;
     g_lastTaskAt = 0;
+    g_remoteLastHp = -1;
+    g_attackActive = false;
+    g_peerMeleeWas = false;
     if (game::exists(v)) {
         jobs::post("Online: removing remote vehicle", [v]() mutable {
             Vehicle x = v;
@@ -291,6 +324,9 @@ void deleteRemotePedOnly() {
     g_remoteStopped = false;
     g_directCleared = false;
     g_lastTaskAt = 0;
+    g_remoteLastHp = -1;
+    g_attackActive = false;
+    g_peerMeleeWas = false;
     if (game::exists(p)) {
         engine::entity::setInvincible(toHandle(p), false);
         jobs::post("Online: removing lost remote player", [p]() mutable {
@@ -389,6 +425,9 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_remoteStopped = false;
         g_directCleared = false;
         g_lastTaskAt = 0;
+        g_remoteLastHp = -1;  // fresh ped: HP tracking restarts from its full health
+        g_attackActive = false;
+        g_peerMeleeWas = false;
         removeBlip();  // re-attach to the new ped on the next tick
         util::log("online: remote player spawned (model 0x%016llX%s)", (unsigned long long)useKey,
                   fallback ? ", fallback for the peer's model" : "");
@@ -466,6 +505,8 @@ void disconnect(bool notifyPeer, const char* why) {
     g_state = State::Off;
     g_isHost = false;
     g_clockSynced = false;
+    g_weatherSynced = false;
+    g_weatherApplied = 0;
     g_peerName.clear();
     g_snapPrev.valid = g_snapLast.valid = false;
     g_pingMs = -1;
@@ -513,8 +554,27 @@ void onConnected(const std::string& peerName) {
     g_lastRecvAt = util::now();
     g_warned = false;
     g_clockSynced = false;  // a fresh session: the client syncs its clock on the first snapshot
+    g_weatherSynced = false;
+    g_weatherApplied = 0;
     util::notify("Online: connected to %s", g_peerName.c_str());
     util::log("online: connected, peer '%s', session %u", g_peerName.c_str(), net::sessionId());
+}
+
+// ---- weather ---------------------------------------------------------------------------------
+// The sender's current weather as a type hash. GET_CURR_WEATHER_STATE writes the
+// previous and the incoming weather hashes plus the blend factor between them through
+// out pointers; this SDK types its parameters as Any (one raw cell), so the pointers
+// go through as integer cells. No code in the base mod reads the weather back, so if
+// the call leaves both hashes at 0 (or returns the hash of neither side), fall back to
+// GET_NEXT_WEATHER_TYPE_HASH_NAME, which names the weather being transitioned to.
+uint32_t currentWeatherHash() {
+    Hash prev = 0, next = 0;
+    float blend = 0.f;
+    MISC::GET_CURR_WEATHER_STATE(Any(uintptr_t(&prev)), Any(uintptr_t(&next)), Any(uintptr_t(&blend)));
+    uint32_t h = (blend >= 0.5f && next) ? uint32_t(next) : uint32_t(prev);
+    if (!h) h = uint32_t(next);
+    if (!h) h = uint32_t(MISC::GET_NEXT_WEATHER_TYPE_HASH_NAME());
+    return h;
 }
 
 // ---- sending: build a snapshot of the local player -------------------------------------------
@@ -590,6 +650,16 @@ void buildAndSendSnapshot() {
     } else {
         g_prevVehPosAt = 0;
     }
+    // Combat state (protocol v3, PvP): the peer plays this back on the reproduced ped
+    // so it does not stand idle while its owner is fighting. Also remembered locally
+    // for damage attribution (see trackRemoteDamage).
+    {
+        uint8_t combat = 0;
+        if (PED::IS_PED_IN_MELEE_COMBAT(me)) combat |= netproto::kCombatMelee;
+        if (PED::IS_PED_SHOOTING(me)) combat |= netproto::kCombatShooting;
+        s.combatFlags = combat;
+        if (combat) g_lastLocalAttackAt = now;
+    }
     // Game clock (protocol v2): both sides send their own; only the client applies
     // the host's (see applyPeerClock). Seconds of day from the CLOCK natives.
     {
@@ -599,6 +669,15 @@ void buildAndSendSnapshot() {
         if (ch >= 0 && ch < 24 && cm >= 0 && cm < 60 && cs >= 0 && cs < 60) {
             s.clockSecOfDay = uint32_t(ch * 3600 + cm * 60 + cs);
             flags |= netproto::kFlagClockValid;
+        }
+    }
+    // Weather (protocol v3): both sides send their own; only the client applies the
+    // host's (see applyPeerWeather).
+    {
+        const uint32_t w = currentWeatherHash();
+        if (w) {
+            s.weatherHash = w;
+            flags |= netproto::kFlagWeatherValid;
         }
     }
     s.flags = flags;
@@ -697,12 +776,23 @@ void updateRemoteLifecycle(double now) {
     // Inside spawn range the ped must exist. Watch for the game despawning it, and for
     // it falling out of the world (still "exists", but far below where the peer is).
     if (game::exists(g_remote)) {
-        const Vector3 rp = game::coords(g_remote);
-        if (rp.z >= last.pos[2] - kLostBelowTargetM) return;  // alive and well
-        util::log("online: remote ped fell out of the world (z %.1f vs target %.1f): respawning",
-                  rp.z, last.pos[2]);
-        g_remoteState = RemoteState::Lost;
-        deleteRemotePedOnly();
+        // PvP death/respawn: the reproduced ped here is dead, while the peer's own
+        // snapshot says they are alive again - they have respawned on their side.
+        // Drop the corpse and rebuild below, so the session recovers instead of
+        // syncing a dead body forever.
+        const bool deadHere = PED::IS_PED_DEAD_OR_DYING(g_remote, FALSE) != FALSE;
+        if (deadHere && !(last.flags & netproto::kFlagDead)) {
+            util::log("online: remote ped is dead but the peer is alive again: respawning it");
+            g_remoteState = RemoteState::Lost;
+            deleteRemotePedOnly();
+        } else {
+            const Vector3 rp = game::coords(g_remote);
+            if (rp.z >= last.pos[2] - kLostBelowTargetM) return;  // alive and well
+            util::log("online: remote ped fell out of the world (z %.1f vs target %.1f): respawning",
+                      rp.z, last.pos[2]);
+            g_remoteState = RemoteState::Lost;
+            deleteRemotePedOnly();
+        }
     }
     // (Re)spawn - only on a fresh snapshot stream, so a silent peer is not respawned
     // into a stale position (the 10 s timeout disconnects the session anyway).
@@ -801,6 +891,45 @@ void applyRemote(double now) {
     g_dbgErrM = errH;
     const float peerSpeed = horizSpeed(cur.vel);
 
+    // ---- PvP attack playback (0.1.5) ------------------------------------------------------
+    // The peer's snapshot combat flags say what its owner is doing; play it back here
+    // so the reproduced ped does not stand idle through a fight. Melee: turn the ped
+    // to the local player and give it the game's own combat task against them for a
+    // short window; while the window runs, the position placement below is skipped,
+    // so Direct Lerp / the go-to task cannot cancel the swing at once. Shooting: a
+    // zero-damage bullet effect towards the local player (the real damage arrives
+    // separately, as a Damage EVENT - it is the authority, not this effect).
+    if (g_cfg.pvpMode) {
+        const bool meleeNow = (cur.combatFlags & netproto::kCombatMelee) != 0;
+        const bool shootingNow = (cur.combatFlags & netproto::kCombatShooting) != 0;
+        Ped me = game::me();
+        if (shootingNow && cur.weaponHash && game::exists(me) &&
+            now - g_lastShotFxAt >= kShotFxMinSec) {
+            g_lastShotFxAt = now;
+            const Vector3 from = game::offset(g_remote, 0.3f, 0.6f, 0.15f);
+            const Vector3 mp = game::coords(me);
+            MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(from, game::vec(mp.x, mp.y, mp.z + 1.0f),
+                                                     0, TRUE, cur.weaponHash, g_remote,
+                                                     TRUE, -1.f, FALSE);
+        }
+        if (meleeNow && !g_peerMeleeWas && !g_attackActive && game::exists(me)) {
+            const Vector3 mp = game::coords(me);
+            engine::entity::setHeading(h, std::atan2(mp.x - myPos[0], mp.y - myPos[1]));
+            engine::ped::fight(h, toHandle(me));
+            g_attackActive = true;
+            g_attackUntil = now + kAttackWindowSec;
+        }
+        g_peerMeleeWas = meleeNow;
+        if (g_attackActive) {
+            if (now < g_attackUntil) {
+                g_syncState = SyncState::Attack;
+                return;  // let the fight task play: no placement, no go-to task
+            }
+            engine::ped::clearTasks(h, false);
+            g_attackActive = false;
+        }
+    }
+
     // Direct Lerp mode (menu / move_mode=1, the default since 0.1.3): no tasks at all.
     // The interpolated target is placed verbatim every frame, so nothing can accumulate
     // or wander; the target itself glides at the peer's real speed, which is what keeps
@@ -881,6 +1010,43 @@ void applyRemote(double now) {
     g_syncState = SyncState::Walk;
 }
 
+// ---- PvP damage tracking (sender side) ------------------------------------------------------
+// While PvP is on, watch the reproduced ped's health in *this* game. A drop is damage
+// somebody here dealt to it; only the part attributable to the local player is sent to
+// the peer as a Damage EVENT (reliable, ACK + retransmit) - the peer applies it to
+// their own player, whose health is the one that matters. Attribution: the game's
+// damaged-by query for the local player, or (when it has no answer) the local player
+// having been in melee combat / shooting within kDamageAttribSec. Environmental
+// damage (a random car running the ped over, falls, NPCs) has neither and is dropped.
+// The attribution record is cleared after every judged drop, so one hit cannot be
+// counted twice.
+void trackRemoteDamage(double now) {
+    if (!g_cfg.pvpMode || !game::exists(g_remote)) {
+        g_remoteLastHp = -1;
+        return;
+    }
+    const int hp = ENTITY::GET_ENTITY_HEALTH(g_remote);
+    if (g_remoteLastHp < 0) {
+        g_remoteLastHp = hp;
+        return;
+    }
+    if (hp < g_remoteLastHp) {
+        const int dmg = g_remoteLastHp - hp;
+        Ped me = game::me();
+        bool mine = false;
+        if (game::exists(me)) {
+            mine = engine::entity::damagedBy(toHandle(g_remote), toHandle(me)) ||
+                   now - g_lastLocalAttackAt <= kDamageAttribSec;
+        }
+        if (mine && dmg > 0) {
+            net::sendEvent(netproto::EventKind::Damage, uint64_t(dmg), 0);
+            util::log("online: dealt %d damage to the remote player (sent)", dmg);
+        }
+        ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(g_remote);
+    }
+    g_remoteLastHp = hp;
+}
+
 // Blip + overhead name for the reproduced ped. While the peer is out of spawn range
 // there is no ped: the blip alone keeps following the newest snapshot position, so the
 // peer stays findable on the map (the overhead name needs a ped and is skipped then).
@@ -945,6 +1111,26 @@ void handleEvent(const net::Inbox& in) {
     case EventKind::Respawned:
         g_snapPrev.valid = false;  // force a snap to the respawn position
         break;
+    case EventKind::Damage: {
+        // PvP: the peer dealt this much damage to our player (they tracked it on the
+        // reproduced ped in their game). Apply it to the local player; at 0 the
+        // game's own death/respawn takes over, and the session recovers through the
+        // usual snapshot flow (our kFlagDead clears when we are back).
+        // Note: there is no SET_PED_TO_RAGDOLL-style native in this SDK's natives.h
+        // (only IS_PED_RAGDOLL / SET_PED_CAN_RAGDOLL), so no forced hit reaction /
+        // ragdoll is applied here - the health change itself is the sync.
+        if (!g_cfg.pvpMode) break;
+        Ped me = game::me();
+        if (!game::exists(me)) break;
+        const int dmg = int(in.event.a);
+        if (dmg <= 0) break;
+        const int hp = ENTITY::GET_ENTITY_HEALTH(me);
+        int next = hp - dmg;
+        if (next < 0) next = 0;
+        ENTITY::SET_ENTITY_HEALTH(me, next, Entity{}, FALSE, FALSE);
+        util::log("online: took %d damage from the remote player (hp %d -> %d)", dmg, hp, next);
+        break;
+    }
     case EventKind::Bye:
         disconnect(false, "the other player left");
         break;
@@ -975,6 +1161,21 @@ void applyPeerClock(const netproto::Snapshot& s) {
     g_clockSynced = true;
 }
 
+// ---- weather sync (the host's weather is the authority, like the clock) -----------------------
+// The client applies the host's weather on the first snapshot of a session and after
+// that only when the received hash changes - never per frame. The apply call is the
+// same one the base mod's Time & Weather page uses (world.cpp applyWeather).
+void applyPeerWeather(const netproto::Snapshot& s) {
+    if (g_isHost || !g_cfg.syncWeather) return;
+    if (!(s.flags & netproto::kFlagWeatherValid) || !s.weatherHash) return;
+    if (g_weatherSynced && s.weatherHash == g_weatherApplied) return;
+    MISC::SET_WEATHER_TYPE(Hash(s.weatherHash), TRUE, FALSE, TRUE, 0.0f, FALSE, FALSE);
+    util::log("online: weather %s to the host's 0x%08X", g_weatherSynced ? "changed" : "synced",
+              unsigned(s.weatherHash));
+    g_weatherApplied = s.weatherHash;
+    g_weatherSynced = true;
+}
+
 void pollNet(double now) {
     // Snapshots (double buffer, latest seq wins - enforced in net.cpp too).
     netproto::Snapshot s;
@@ -989,6 +1190,7 @@ void pollNet(double now) {
             g_warned = false;
             if (g_state == State::Connected) {
                 applyPeerClock(s);
+                applyPeerWeather(s);
                 if (s.pedModelKey && !game::exists(g_remote)) spawnRemotePed(s);
             }
         }
@@ -1121,11 +1323,20 @@ int buildMenu() {
         })
         .val([] { return g_cfg.name; })
         .integer("Host Port", &g_cfg.hostPort, 1, 65535, 1, "%d", "The UDP port Host listens on. Saved to online.ini.", [] { saveCfg(); })
-        .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "The other player's character takes no damage in your game. On by default.", [] {
+        .toggle("PvP Mode", &g_cfg.pvpMode, "On (default): the two players can fight - attack animations are played back on the other player's character, and damage you deal to it is sent to them and applied to their player. Off: the other player's character is friendly and invincible in your game. Changing this rebuilds the other player's character.", [] {
             saveCfg();
-            if (game::exists(g_remote)) engine::entity::setInvincible(toHandle(g_remote), g_cfg.remoteInvincible);
+            // Side and invincibility are set at spawn time, so rebuild the ped to be
+            // sure the new mode is what the game actually runs.
+            if (game::exists(g_remote)) deleteRemotePedOnly();
+        })
+        .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "Extra protection: the other player's character takes no damage in your game even with PvP Mode on. Off by default (and PvP Mode off also makes it invincible).", [] {
+            saveCfg();
+            if (game::exists(g_remote)) engine::entity::setInvincible(toHandle(g_remote), effectiveInvincible());
         })
         .toggle("Sync Time", &g_cfg.syncTime, "Client only: match the host's time of day when you connect, and re-sync when it drifts by a game minute or more. The host's clock is the authority - the host never takes yours. On by default.", [] {
+            saveCfg();
+        })
+        .toggle("Sync Weather", &g_cfg.syncWeather, "Client only: match the host's weather when you connect, and again whenever the host's weather changes. The host's weather is the authority. On by default.", [] {
             saveCfg();
         })
         .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions).", [] { return std::string(); });
@@ -1176,6 +1387,7 @@ void tick(double now) {
         }
         updateRemoteLifecycle(now);
         applyRemote(now);
+        trackRemoteDamage(now);
         drawRemoteMarkers();
     }
 }

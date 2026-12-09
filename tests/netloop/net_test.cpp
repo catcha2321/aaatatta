@@ -6,6 +6,7 @@
 //   HELLO -> WELCOME handshake, session id adoption,
 //   SNAPSHOT both ways with increasing sequence numbers,
 //   EVENT -> ACK (and no retransmit after the ACK),
+//   the protocol v3 fields (weather hash, combat flags, Damage EVENT),
 //   PING -> PONG echo.
 // Exit code 0 = all checks passed, 1 = a check failed (printed to stdout).
 //
@@ -142,9 +143,11 @@ int main() {
         s.pos[0] = 100.f + i;
         s.pos[1] = 200.f;
         s.pos[2] = 10.f;
-        s.flags = netproto::kFlagInVehicle | netproto::kFlagClockValid;
+        s.flags = netproto::kFlagInVehicle | netproto::kFlagClockValid | netproto::kFlagWeatherValid;
         s.vehModelKey = 777;
         s.clockSecOfDay = 45296;  // 12:34:56 - protocol v2 clock field must round-trip
+        s.weatherHash = 0xDEADBEEFu;  // protocol v3 weather field must round-trip
+        s.combatFlags = netproto::kCombatMelee | netproto::kCombatShooting;  // protocol v3
         net::sendSnapshot(s);
         n = host.recv(buf, sizeof buf, 3000, &from);
         if (n != int(sizeof(netproto::Snapshot))) { seqOk = false; break; }
@@ -153,6 +156,8 @@ int main() {
         if (got.h.type != uint16_t(netproto::Type::Snapshot) || got.h.seq <= lastSeq) seqOk = false;
         if (got.pos[0] != 100.f + i || got.vehModelKey != 777) seqOk = false;
         if (got.clockSecOfDay != 45296 || !(got.flags & netproto::kFlagClockValid)) seqOk = false;
+        if (got.weatherHash != 0xDEADBEEFu || !(got.flags & netproto::kFlagWeatherValid)) seqOk = false;
+        if (got.combatFlags != (netproto::kCombatMelee | netproto::kCombatShooting)) seqOk = false;
         lastSeq = got.h.seq;
     }
     check(seqOk, "SNAPSHOTs arrive with strictly increasing seq and intact payload");
@@ -163,8 +168,10 @@ int main() {
         netproto::initHeader(s.h, netproto::Type::Snapshot, 7, kSession);
         s.pedModelKey = 4242;
         s.pos[0] = -5.f; s.pos[1] = 6.f; s.pos[2] = 7.f;
-        s.flags = netproto::kFlagClockValid;
+        s.flags = netproto::kFlagClockValid | netproto::kFlagWeatherValid;
         s.clockSecOfDay = 86399;  // 23:59:59 - edge of the seconds-of-day range
+        s.weatherHash = 0x12345678u;
+        s.combatFlags = netproto::kCombatMelee;
         host.send(&s, sizeof s);
         bool ok = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
@@ -180,6 +187,9 @@ int main() {
         check(net::latestSnapshot(&clk, &clkSeq) && clk.clockSecOfDay == 86399 &&
                   (clk.flags & netproto::kFlagClockValid),
               "SNAPSHOT clock field (seconds of day) survives the round trip");
+        check(clk.weatherHash == 0x12345678u && (clk.flags & netproto::kFlagWeatherValid) &&
+                  clk.combatFlags == netproto::kCombatMelee,
+              "SNAPSHOT weather hash + combat flags (protocol v3) survive the round trip");
         // A stale (older seq) snapshot must not overwrite it.
         netproto::Snapshot stale{};
         netproto::initHeader(stale.h, netproto::Type::Snapshot, 3, kSession);
@@ -224,6 +234,26 @@ int main() {
             ackOk = ack.h.seq == 55;
         }
         check(ackOk, "client ACKs the host EVENT with its seq");
+    }
+
+    // ---- EVENT host -> client: Damage (protocol v3, PvP) ------------------------------------
+    {
+        netproto::Event dmg{};
+        netproto::initHeader(dmg.h, netproto::Type::Event, 56, kSession);
+        dmg.kind = uint32_t(netproto::EventKind::Damage);
+        dmg.a = 37;  // HP damage dealt
+        host.send(&dmg, sizeof dmg);
+        check(waitInbox(netproto::Type::Event, 3000, &in) &&
+                  in.event.kind == uint32_t(netproto::EventKind::Damage) && in.event.a == 37,
+              "client delivers the host Damage EVENT with its amount");
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool ackOk = false;
+        if (n == int(sizeof(netproto::Ack))) {
+            netproto::Ack ack{};
+            std::memcpy(&ack, buf, sizeof ack);
+            ackOk = ack.h.seq == 56;
+        }
+        check(ackOk, "client ACKs the Damage EVENT with its seq");
     }
 
     // ---- PING -> PONG -----------------------------------------------------------------------
