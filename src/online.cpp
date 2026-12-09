@@ -597,7 +597,7 @@ void buildAndSendSnapshot() {
         const int cm = CLOCK::GET_CLOCK_MINUTES();
         const int cs = CLOCK::GET_CLOCK_SECONDS();
         if (ch >= 0 && ch < 24 && cm >= 0 && cm < 60 && cs >= 0 && cs < 60) {
-            s.clockSecOfDay = uint16_t(ch * 3600 + cm * 60 + cs);
+            s.clockSecOfDay = uint32_t(ch * 3600 + cm * 60 + cs);
             flags |= netproto::kFlagClockValid;
         }
     }

@@ -102,7 +102,8 @@ struct Snapshot {
     // Game clock of the sender (protocol v2): seconds of day, 0..86399, valid when
     // flags & kFlagClockValid. The host is the authority; the client applies it
     // (see online.cpp, time sync). Both sides send it; only the client applies it.
-    uint16_t clockSecOfDay = 0;
+    // uint32_t, not uint16_t: a day has 86400 seconds, which does not fit in 16 bits.
+    uint32_t clockSecOfDay = 0;
 };
 
 struct Event {
@@ -124,7 +125,7 @@ struct PingPong {
 #pragma pack(pop)
 
 static_assert(sizeof(Header) == 16, "wire header size");
-static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 2, "wire snapshot size");
+static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 4, "wire snapshot size");
 static_assert(sizeof(Hello) == 16 + 32 + 8, "wire hello size");
 static_assert(sizeof(Welcome) == 16 + 32 + 8, "wire welcome size");
 static_assert(sizeof(Event) == 16 + 4 + 8 + 8, "wire event size");
