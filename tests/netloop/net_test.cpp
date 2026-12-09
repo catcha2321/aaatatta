@@ -142,8 +142,9 @@ int main() {
         s.pos[0] = 100.f + i;
         s.pos[1] = 200.f;
         s.pos[2] = 10.f;
-        s.flags = netproto::kFlagInVehicle;
+        s.flags = netproto::kFlagInVehicle | netproto::kFlagClockValid;
         s.vehModelKey = 777;
+        s.clockSecOfDay = 45296;  // 12:34:56 - protocol v2 clock field must round-trip
         net::sendSnapshot(s);
         n = host.recv(buf, sizeof buf, 3000, &from);
         if (n != int(sizeof(netproto::Snapshot))) { seqOk = false; break; }
@@ -151,6 +152,7 @@ int main() {
         std::memcpy(&got, buf, sizeof got);
         if (got.h.type != uint16_t(netproto::Type::Snapshot) || got.h.seq <= lastSeq) seqOk = false;
         if (got.pos[0] != 100.f + i || got.vehModelKey != 777) seqOk = false;
+        if (got.clockSecOfDay != 45296 || !(got.flags & netproto::kFlagClockValid)) seqOk = false;
         lastSeq = got.h.seq;
     }
     check(seqOk, "SNAPSHOTs arrive with strictly increasing seq and intact payload");
@@ -161,6 +163,8 @@ int main() {
         netproto::initHeader(s.h, netproto::Type::Snapshot, 7, kSession);
         s.pedModelKey = 4242;
         s.pos[0] = -5.f; s.pos[1] = 6.f; s.pos[2] = 7.f;
+        s.flags = netproto::kFlagClockValid;
+        s.clockSecOfDay = 86399;  // 23:59:59 - edge of the seconds-of-day range
         host.send(&s, sizeof s);
         bool ok = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
@@ -171,6 +175,11 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         check(ok, "client stores the host SNAPSHOT in the double buffer");
+        netproto::Snapshot clk{};
+        uint32_t clkSeq = 0;
+        check(net::latestSnapshot(&clk, &clkSeq) && clk.clockSecOfDay == 86399 &&
+                  (clk.flags & netproto::kFlagClockValid),
+              "SNAPSHOT clock field (seconds of day) survives the round trip");
         // A stale (older seq) snapshot must not overwrite it.
         netproto::Snapshot stale{};
         netproto::initHeader(stale.h, netproto::Type::Snapshot, 3, kSession);

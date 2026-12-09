@@ -7,7 +7,8 @@
 //   Header:  u32 magic 'MPM1' | u16 version | u16 type | u32 seq | u32 sessionId
 //   HELLO:   client -> host, player name (join attempt; retransmitted until WELCOME)
 //   WELCOME: host -> client, sessionId + host name + host ped model key
-//   SNAPSHOT: both ways, 20 Hz, latest-only (older seq is dropped)
+//   SNAPSHOT: both ways, 20 Hz, latest-only (older seq is dropped); carries the
+//             sender's game clock (v2) for host-authoritative time sync
 //   EVENT:   both ways, reliable: ACK + retransmit, at most 3 tries (see net.cpp)
 //   ACK:     acknowledges an EVENT seq
 //   PING:    carries the sender's tick counter; the peer echoes it back as PONG
@@ -21,7 +22,7 @@
 namespace netproto {
 
 constexpr uint32_t kMagic = 0x314D504Du;  // 'MPM1' as little-endian bytes M,P,M,1
-constexpr uint16_t kVersion = 1;
+constexpr uint16_t kVersion = 2;          // v2 (0.1.4): Snapshot carries the sender's clock
 constexpr size_t kMaxName = 32;           // bytes of UTF-8, not counting the NUL we add locally
 constexpr size_t kMaxPacket = 512;        // every packet type fits well inside this
 
@@ -50,6 +51,7 @@ constexpr uint8_t kFlagDead = 1 << 1;
 constexpr uint8_t kFlagInAir = 1 << 2;
 constexpr uint8_t kFlagRagdoll = 1 << 3;
 constexpr uint8_t kFlagSwimming = 1 << 4;
+constexpr uint8_t kFlagClockValid = 1 << 5;  // Snapshot::clockSecOfDay holds the sender's game clock
 
 // Snapshot::moveState.
 constexpr uint8_t kMoveIdle = 0;
@@ -97,6 +99,10 @@ struct Snapshot {
     float vehVel[3] = {};     // derived from position deltas, same as vel
     float vehRot[3] = {};
     float vehSpeed = 0;       // GET_ENTITY_SPEED of the vehicle (scalar, m/s)
+    // Game clock of the sender (protocol v2): seconds of day, 0..86399, valid when
+    // flags & kFlagClockValid. The host is the authority; the client applies it
+    // (see online.cpp, time sync). Both sides send it; only the client applies it.
+    uint16_t clockSecOfDay = 0;
 };
 
 struct Event {
@@ -118,7 +124,7 @@ struct PingPong {
 #pragma pack(pop)
 
 static_assert(sizeof(Header) == 16, "wire header size");
-static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4, "wire snapshot size");
+static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 2, "wire snapshot size");
 static_assert(sizeof(Hello) == 16 + 32 + 8, "wire hello size");
 static_assert(sizeof(Welcome) == 16 + 32 + 8, "wire welcome size");
 static_assert(sizeof(Event) == 16 + 4 + 8 + 8, "wire event size");

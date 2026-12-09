@@ -120,6 +120,12 @@ Start the game as usual (`series-x.cmd`). Press **F5** for the menu.
 5. **Disconnect** removes the other player's character and vehicle from your game. If no
    packets arrive for 5 s a warning is shown; after 10 s the session disconnects itself.
 
+**Time of day:** the host's clock is the authority. Every snapshot carries the sender's
+game clock, and the client matches the host's time of day as soon as it connects, then
+re-syncs only when the drift reaches a game minute (never per frame, so shadows and
+lighting don't flicker). The host never takes the client's clock. Turn it off with
+**Online Co-op → Sync Time** (on by default, `sync_time` in `online.ini`).
+
 ## Testing
 
 - **Net layer only (one PC, no game):** `tests\netloop\build_net_test.bat` builds
@@ -146,6 +152,7 @@ in the artifact). Keys:
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game | `1` |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
 | `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the interpolated position every frame; no walking animation, but the position itself glides at the peer's real speed) | `1` (Direct Lerp, since 0.1.3) |
+| `sync_time` | `1`: the client matches the host's time of day (on connect, then whenever the drift reaches a game minute) | `1` |
 
 ## Notes / known limits of the MVP
 
@@ -165,8 +172,11 @@ in the artifact). Keys:
   online reproduction now uses `SET_ENTITY_COORDS_NO_OFFSET` (the old `SET_ENTITY_COORDS`
   path added a feet-based offset to centre coordinates), snapshots extrapolate by
   velocity (max 250 ms) instead of freezing at the newest sample, and Direct Lerp is
-  the default movement mode. All still need a two-machine re-check; the CI-verified
-  parts are the build and the net-layer loopback test.
+  the default movement mode. 0.1.4 adds host-authoritative time-of-day sync (protocol
+  v2: snapshots carry the sender's clock; the client syncs on connect and re-syncs at
+  60 game-seconds of drift; **both sides must run 0.1.4+** - the protocol version
+  changed, so a 0.1.3 client cannot join a 0.1.4 host). All still need a two-machine
+  re-check; the CI-verified parts are the build and the net-layer loopback test.
 - Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
   `move_mode=0` line (written by 0.1.2 or earlier), the new Direct Lerp default does
   not apply - switch it in the menu (Online Co-op → Movement Mode) or delete that line.

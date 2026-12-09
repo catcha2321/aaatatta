@@ -41,6 +41,7 @@ constexpr float kDespawnRangeM = 200.0f;    // beyond this, drop the remote ped/
 constexpr float kLostBelowTargetM = 50.0f;  // ped exists but this far below the target Z -> it fell out of the world: treat as lost and respawn
 constexpr int kModelLoadTimeoutMs = 2000;   // REQUEST_MODEL wait before giving up / falling back (was 6000 in 0.1.1 and earlier)
 constexpr double kRespawnFreshSec = 2.0;    // auto-respawn only while the newest snapshot is at most this old
+constexpr int kTimeSyncThresholdSec = 60;   // client re-syncs its clock to the host only when the drift reaches this many game seconds (the connect-time sync is unconditional)
 
 constexpr float kPi = 3.14159265f;
 constexpr float kTwoPi = 6.28318531f;
@@ -54,6 +55,7 @@ struct Settings {
     bool remoteInvincible = true;
     int interpDelayMs = 100;
     int moveMode = 1;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode); Direct is the default since 0.1.3 (Hybrid stuttered on real hardware)
+    bool syncTime = true;  // client matches the host's clock (online.ini sync_time); on by default
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -70,6 +72,7 @@ void loadCfg() {
         g_cfg.remoteInvincible = ini.geti("remote_invincible", 1) != 0;
         g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
         g_cfg.moveMode = ini.geti("move_mode", 1) != 0 ? 1 : 0;
+        g_cfg.syncTime = ini.geti("sync_time", 1) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -88,6 +91,7 @@ void saveCfg() {
     ini.seti("remote_invincible", g_cfg.remoteInvincible ? 1 : 0);
     ini.seti("interp_delay_ms", g_cfg.interpDelayMs);
     ini.seti("move_mode", g_cfg.moveMode);
+    ini.seti("sync_time", g_cfg.syncTime ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -102,6 +106,8 @@ double g_connectAt = 0;
 int g_helloTries = 0;
 double g_lastHelloAt = 0;
 bool g_warned = false;
+bool g_isHost = false;         // this side's role in the session; the host's game clock is the authority
+bool g_clockSynced = false;    // client only: the unconditional connect-time clock sync has been applied
 int g_pingMs = -1;             // last measured RTT, -1 unknown
 uint32_t g_pingSentTick = 0;   // GET_GAME_TIMER value carried by the last PING
 
@@ -458,6 +464,8 @@ void disconnect(bool notifyPeer, const char* why) {
     g_remoteOutOfRange = false;
     g_remoteState = RemoteState::None;
     g_state = State::Off;
+    g_isHost = false;
+    g_clockSynced = false;
     g_peerName.clear();
     g_snapPrev.valid = g_snapLast.valid = false;
     g_pingMs = -1;
@@ -474,6 +482,7 @@ void startHost() {
         util::notify("Online: could not host on port %d (%s)", g_cfg.hostPort, err.c_str());
         return;
     }
+    g_isHost = true;
     g_state = State::Listening;
     g_lastRecvAt = util::now();
     util::notify("Online: hosting on UDP %d - waiting for a player to join", g_cfg.hostPort);
@@ -490,6 +499,7 @@ void startJoin(const std::string& ip, int port) {
     g_cfg.joinIp = ip;
     g_cfg.joinPort = port;
     saveCfg();
+    g_isHost = false;
     g_state = State::Connecting;
     g_connectAt = util::now();
     g_helloTries = 0;
@@ -502,6 +512,7 @@ void onConnected(const std::string& peerName) {
     g_peerName = peerName.empty() ? "Player 2" : peerName;
     g_lastRecvAt = util::now();
     g_warned = false;
+    g_clockSynced = false;  // a fresh session: the client syncs its clock on the first snapshot
     util::notify("Online: connected to %s", g_peerName.c_str());
     util::log("online: connected, peer '%s', session %u", g_peerName.c_str(), net::sessionId());
 }
@@ -578,6 +589,17 @@ void buildAndSendSnapshot() {
         s.vehSpeed = engine::entity::speed(v);
     } else {
         g_prevVehPosAt = 0;
+    }
+    // Game clock (protocol v2): both sides send their own; only the client applies
+    // the host's (see applyPeerClock). Seconds of day from the CLOCK natives.
+    {
+        const int ch = CLOCK::GET_CLOCK_HOURS();
+        const int cm = CLOCK::GET_CLOCK_MINUTES();
+        const int cs = CLOCK::GET_CLOCK_SECONDS();
+        if (ch >= 0 && ch < 24 && cm >= 0 && cm < 60 && cs >= 0 && cs < 60) {
+            s.clockSecOfDay = uint16_t(ch * 3600 + cm * 60 + cs);
+            flags |= netproto::kFlagClockValid;
+        }
     }
     s.flags = flags;
     net::sendSnapshot(s);
@@ -929,6 +951,30 @@ void handleEvent(const net::Inbox& in) {
     }
 }
 
+// ---- time sync (the host's clock is the authority) ---------------------------------------------
+// The client matches the host's time of day: unconditionally on the first snapshot of a
+// session, after that only when the drift reaches kTimeSyncThresholdSec game seconds - the
+// clock is never rewritten per frame (that would flicker shadows and lighting). The host
+// ignores the client's clock entirely, and the Sync Time menu toggle turns applying off.
+void applyPeerClock(const netproto::Snapshot& s) {
+    if (g_isHost || !g_cfg.syncTime) return;
+    if (!(s.flags & netproto::kFlagClockValid)) return;
+    const int host = int(s.clockSecOfDay);
+    if (host > 86399) return;
+    const int mine = CLOCK::GET_CLOCK_HOURS() * 3600 + CLOCK::GET_CLOCK_MINUTES() * 60 +
+                     CLOCK::GET_CLOCK_SECONDS();
+    int diff = host - mine;  // circular difference, so 23:59 vs 00:01 is 2 minutes, not a day
+    if (diff > 43200) diff -= 86400;
+    if (diff < -43200) diff += 86400;
+    const int adiff = diff < 0 ? -diff : diff;
+    if (g_clockSynced && adiff < kTimeSyncThresholdSec) return;
+    CLOCK::SET_CLOCK_TIME(host / 3600, (host % 3600) / 60, host % 60, FALSE);
+    util::log("online: clock %s to the host's %02d:%02d:%02d (drift was %+d s)",
+              g_clockSynced ? "re-synced" : "synced", host / 3600, (host % 3600) / 60,
+              host % 60, diff);
+    g_clockSynced = true;
+}
+
 void pollNet(double now) {
     // Snapshots (double buffer, latest seq wins - enforced in net.cpp too).
     netproto::Snapshot s;
@@ -942,6 +988,7 @@ void pollNet(double now) {
             g_dbgPeerSpeed = (s.flags & netproto::kFlagInVehicle) ? horizSpeed(s.vehVel) : horizSpeed(s.vel);
             g_warned = false;
             if (g_state == State::Connected) {
+                applyPeerClock(s);
                 if (s.pedModelKey && !game::exists(g_remote)) spawnRemotePed(s);
             }
         }
@@ -1077,6 +1124,9 @@ int buildMenu() {
         .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "The other player's character takes no damage in your game. On by default.", [] {
             saveCfg();
             if (game::exists(g_remote)) engine::entity::setInvincible(toHandle(g_remote), g_cfg.remoteInvincible);
+        })
+        .toggle("Sync Time", &g_cfg.syncTime, "Client only: match the host's time of day when you connect, and re-sync when it drifts by a game minute or more. The host's clock is the authority - the host never takes yours. On by default.", [] {
+            saveCfg();
         })
         .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions).", [] { return std::string(); });
     return id;
