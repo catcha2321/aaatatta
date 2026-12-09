@@ -59,7 +59,18 @@ std::mutex g_inMutex;
 bool g_snapInValid = false;
 netproto::Snapshot g_snapIn{};
 uint32_t g_snapInSeq = 0;
+uint32_t g_snapInSession = 0;  // session the buffered snapshot belongs to: a snapshot
+                               // from another session starts a fresh seq baseline
+                               // instead of being dropped as "stale" (0.2.1)
 std::deque<Inbox> g_inbox;
+
+// EVENT receive de-duplication (0.2.1): the last EVENT seq delivered to the inbox,
+// per session. A retransmitted EVENT (its ACK was lost) is ACKed again but not
+// delivered twice - before this, a lost ACK meant e.g. a Damage EVENT was applied
+// twice. Touched only on the net thread and in resetNetSessionState() (which runs
+// either on the net thread or while it is stopped), so no extra locking.
+uint32_t g_eventRxSession = 0;
+uint32_t g_eventRxSeq = 0;
 
 std::atomic<uint32_t> g_droppedEvents{0};
 std::atomic<uint64_t> g_sent{0}, g_received{0};
@@ -81,6 +92,42 @@ void setPeer(const sockaddr_in& a) {
     std::lock_guard<std::mutex> lk(g_peerMutex);
     g_peer = a;
     g_havePeer = true;
+}
+
+// Issue a fresh session id. The counter mixed in guarantees two ids issued in the
+// same timer tick still differ (a session takeover can follow the original issue
+// within milliseconds, and the peer must be able to tell the sessions apart).
+uint32_t issueSessionId() {
+    static std::atomic<uint32_t> counter{0};
+    const uint32_t c = ++counter;
+    const uint32_t id = uint32_t(GetTickCount()) ^ (c * 0x9E3779B9u) ^ 0x4D504D31u;
+    return id ? id : 1;
+}
+
+// Reset every piece of per-session state in this layer: outbound sequence counters,
+// the pending snapshot, the EVENT retransmit queue (a leftover event of the old
+// session must never be sent into the new one), the inbound snapshot buffer and its
+// seq baseline, the inbox (control packets of the old session are meaningless now)
+// and the EVENT receive de-dup baseline. The session id itself and the peer address
+// are the caller's business. Runs on the net thread (session takeover), from
+// startCommon (thread not started yet) or from stop (thread already joined).
+void resetNetSessionState() {
+    {
+        std::lock_guard<std::mutex> lk(g_outMutex);
+        g_outRaw.clear();
+        g_events.clear();
+        g_snapPending = false;
+        g_seqSnap = g_seqHello = g_seqPing = g_seqBye = g_seqEvent = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_inMutex);
+        g_inbox.clear();
+        g_snapInValid = false;
+        g_snapInSeq = 0;
+        g_snapInSession = 0;
+    }
+    g_eventRxSession = 0;
+    g_eventRxSeq = 0;
 }
 
 void rawSend(SOCKET s, const void* data, size_t len, const sockaddr_in& to) {
@@ -170,13 +217,30 @@ void handlePacket(SOCKET s, const uint8_t* data, size_t len, const sockaddr_in& 
         if (len < sizeof(netproto::Hello)) return;
         std::memcpy(&in.hello, data, sizeof in.hello);
         if (g_role == Role::Host) {
-            // Adopt this sender as the peer and issue a session id (once).
-            setPeer(from);
-            if (g_session.load() == 0) {
-                const uint32_t issued = uint32_t(reinterpret_cast<uintptr_t>(&g_session)) ^
-                                        uint32_t(GetTickCount()) ^ 0x4D504D31u;
-                g_session.store(issued ? issued : 1);
+            // Is this sender the peer of the running session, or a (re)connecting
+            // one? A restarted client binds a new ephemeral port, so its HELLO
+            // almost always comes from a different address than the old peer's.
+            bool newPeer;
+            {
+                std::lock_guard<std::mutex> lk(g_peerMutex);
+                newPeer = !g_havePeer || g_peer.sin_addr.s_addr != from.sin_addr.s_addr ||
+                          g_peer.sin_port != from.sin_port;
             }
+            if (newPeer && g_session.load() != 0) {
+                // Session takeover (0.2.1): the old session is replaced on the
+                // spot. Without this, the old session id stayed in force and -
+                // worse - the snapshot buffer kept the old session's seq
+                // baseline, so every snapshot of the new session (seq restarting
+                // at 1) was dropped as "stale" and the peer froze at its spawn
+                // position forever: the reconnect bug this release fixes.
+                resetNetSessionState();
+                g_session.store(issueSessionId());
+            } else if (g_session.load() == 0) {
+                g_session.store(issueSessionId());
+            }
+            // Adopt this sender as the peer (a reconnect from a new port is fine).
+            setPeer(from);
+            in.fromNewPeer = newPeer;
             in.sessionId = g_session.load();
         }
         pushInbox(in);
@@ -194,6 +258,14 @@ void handlePacket(SOCKET s, const uint8_t* data, size_t len, const sockaddr_in& 
         netproto::Snapshot snap;
         std::memcpy(&snap, data, sizeof snap);
         std::lock_guard<std::mutex> lk(g_inMutex);
+        if (h.sessionId != g_snapInSession) {
+            // First snapshot of a different session than the buffered one: its
+            // seq baseline starts over, so reset ours instead of dropping every
+            // packet as stale against the old session's last seq (0.2.1).
+            g_snapInSession = h.sessionId;
+            g_snapInSeq = 0;
+            g_snapInValid = false;
+        }
         if (!g_snapInValid || h.seq > g_snapInSeq) {  // latest-only double buffer
             g_snapIn = snap;
             g_snapInSeq = h.seq;
@@ -205,12 +277,20 @@ void handlePacket(SOCKET s, const uint8_t* data, size_t len, const sockaddr_in& 
         if (len < sizeof(netproto::Event)) return;
         std::memcpy(&in.event, data, sizeof in.event);
         // ACK at once, from this thread (socket work stays on the net thread).
+        // Duplicates are ACKed too - the sender retransmits because it never saw
+        // our first ACK - but they are not delivered to the inbox a second time.
         sockaddr_in to;
         if (peerAddr(&to)) {
             netproto::Ack ack;
             netproto::initHeader(ack.h, netproto::Type::Ack, h.seq, g_session.load());
             rawSend(s, &ack, sizeof ack, to);
         }
+        if (h.sessionId != g_eventRxSession) {  // a new session restarts the seq
+            g_eventRxSession = h.sessionId;
+            g_eventRxSeq = 0;
+        }
+        if (h.seq <= g_eventRxSeq) break;  // retransmit of an already-delivered EVENT
+        g_eventRxSeq = h.seq;
         pushInbox(in);
         break;
     }
@@ -299,19 +379,7 @@ bool startCommon(Role role_, const std::string& ip, uint16_t port, std::string* 
             g_havePeer = true;
         }
     }
-    {
-        std::lock_guard<std::mutex> lk(g_outMutex);
-        g_outRaw.clear();
-        g_events.clear();
-        g_snapPending = false;
-        g_seqSnap = g_seqHello = g_seqPing = g_seqBye = g_seqEvent = 0;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_inMutex);
-        g_inbox.clear();
-        g_snapInValid = false;
-        g_snapInSeq = 0;
-    }
+    resetNetSessionState();
     g_session.store(0);
     g_role = role_;
     g_run.store(true);
@@ -338,6 +406,14 @@ void stop() {
     if (g_thread.joinable()) g_thread.join();
     g_role = Role::None;
     g_session.store(0);
+    // The session is over: forget the peer's address and every piece of
+    // per-session state, so nothing of this session can leak into the next one
+    // even if start* is somehow not the next call (0.2.1).
+    {
+        std::lock_guard<std::mutex> lk(g_peerMutex);
+        g_havePeer = false;
+    }
+    resetNetSessionState();
 }
 
 bool running() { return g_run.load(); }

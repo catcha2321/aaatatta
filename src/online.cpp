@@ -67,6 +67,18 @@ constexpr float kTaskLeadMoveMaxM = 5.0f;   // 0.2.0: the moving lead is clamped
 constexpr float kTaskLeadMoveMinMps = 0.5f; // 0.2.0: peer horizontal speed at/above this counts as "moving" for the long lead
 constexpr float kTaskBoostPerMeter = 0.2f;  // 0.1.9: task speed boost per metre of horizontal error (factor = 1 + min(err, kFootSnapDistanceM) * this, so at most 2x)
 constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed never exceeds this
+// Velocity Assist (0.2.1): the "Direct Lerp + walk animation" idea cannot be built
+// in this game build - there is no TASK_PLAY_ANIM among its natives (see npc.cpp)
+// and no walk/run clip names exist in the data files - so instead the walk task
+// keeps producing the gait while SET_ENTITY_VELOCITY (natives.h, real) helps the
+// ped's physics body track the target: every frame while the peer is moving, the
+// ped's velocity is set to the peer's interpolated velocity plus a correction
+// proportional to the remaining error. No position is ever written, so the walk
+// cycle is not overwritten the way 0.1.9's per-frame placement overwrote it; the
+// velocity only biases where the task-driven ped drifts. The correction is
+// horizontal only and capped, so it can hurry a lagging ped but never fling it.
+constexpr float kVelAssistGain = 1.5f;       // 0.2.1: correction velocity per metre of horizontal error (1/s)
+constexpr float kVelAssistMaxCorrMps = 3.0f; // 0.2.1: cap on the correction part of the assisted velocity
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr double kRideEnterTimeoutSec = 10.0;  // passenger sync: a redirected TASK_ENTER_VEHICLE gets this long (its own timeout) before the direct-placement fallback
 constexpr double kRideEnterLostSec = 0.75;     // passenger sync: the game reporting "not entering" for this long cancels a redirected enter (the player walked away)
@@ -105,6 +117,7 @@ struct Settings {
     bool syncWeather = true;  // client matches the host's weather (online.ini sync_weather); on by default
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
     bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
+    bool velocityAssist = true;  // Animated mode: SET_ENTITY_VELOCITY helps the walk task track the target (online.ini velocity_assist); ON by default, OFF reproduces 0.2.0 exactly
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -125,6 +138,7 @@ void loadCfg() {
         g_cfg.syncWeather = ini.geti("sync_weather", 1) != 0;
         g_cfg.pvpMode = ini.geti("pvp_mode", 1) != 0;
         g_cfg.forceGenericModel = ini.geti("force_generic_model", 0) != 0;
+        g_cfg.velocityAssist = ini.geti("velocity_assist", 1) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -147,6 +161,7 @@ void saveCfg() {
     ini.seti("sync_weather", g_cfg.syncWeather ? 1 : 0);
     ini.seti("pvp_mode", g_cfg.pvpMode ? 1 : 0);
     ini.seti("force_generic_model", g_cfg.forceGenericModel ? 1 : 0);
+    ini.seti("velocity_assist", g_cfg.velocityAssist ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -736,6 +751,69 @@ void dropRemoteVehicle() {
 }
 
 // ---- connection control ----------------------------------------------------------------------
+// Reset ALL session-scoped state on this side (0.2.1). Called on every path that
+// ends a session (disconnect: manual, timeout, peer BYE) and on every path that
+// starts one (onConnected, and the host's reconnect takeover in pollNet), so no
+// path can leak the old session into the new one.
+//
+// The leak this fixes: g_lastSnapSeq was never reset anywhere. pollNet accepts a
+// snapshot only when its seq is greater than g_lastSnapSeq, so after a reconnect
+// - where the peer's seq counters restart at 1 - every new snapshot was judged
+// "stale" against the old session's last seq and dropped forever. The reproduced
+// ped then only ever existed from the HELLO/WELCOME seed spawn (which places it
+// at the *local* player's position) and never moved again: the field report
+// "after reconnecting, the other player stands in a completely wrong place and
+// nothing is reflected any more". The same applied to the sender-side velocity
+// derivation (a new session's first snapshot inherited the old session's last
+// position and produced a bogus velocity) and to assorted timers and trackers
+// below. Entity handles are NOT touched here: deleteRemoteEntities() owns those
+// (and already resets the per-ped trackers tied to the deleted entities).
+// g_genericModelKey deliberately survives: it is a citizen model key read from
+// this game world, not from the session, so it stays valid across reconnects.
+void resetSessionState() {
+    // Received-snapshot interpolation state and its seq baseline.
+    g_snapPrev.valid = g_snapLast.valid = false;
+    g_lastSnapSeq = 0;
+    // Sender-side velocity derivation (position deltas of *this* player).
+    g_prevPos = Vector3{};
+    g_prevPosAt = 0;
+    g_prevVehPos = Vector3{};
+    g_prevVehPosAt = 0;
+    // Send / ping timers.
+    g_lastSnapSentAt = 0;
+    g_lastPingSentAt = 0;
+    g_pingSentTick = 0;
+    g_pingMs = -1;
+    // Walk-task issue state (the X/Y half was not reset by deleteRemoteEntities).
+    g_lastTaskX = 0;
+    g_lastTaskY = 0;
+    // PvP playback / attribution timers.
+    g_attackUntil = 0;
+    g_lastShotFxAt = 0;
+    g_lastLocalAttackAt = 0;
+    g_lastGroupCheckAt = 0;
+    g_lastGroupLogAt = 0;
+    // Passenger-sync local enter redirect timers (flags/seat are entity state,
+    // reset by deleteRemoteEntities / dropRemoteVehicle).
+    g_localEnterAt = 0;
+    g_localEnterLostAt = 0;
+    // Model memories and lifecycle/debug state.
+    g_failedModelKey = 0;
+    g_spawnBlockedKey = 0;
+    g_remoteOutOfRange = false;
+    g_remoteState = RemoteState::None;
+    g_syncState = SyncState::Idle;
+    g_dbgErrM = 0;
+    g_dbgPeerSpeed = 0;
+    g_dbgPeerDistM = 0;
+    g_lastGenericScanAt = 0;
+    // Host-authoritative sync: a fresh session re-syncs clock and weather.
+    g_clockSynced = false;
+    g_weatherSynced = false;
+    g_weatherApplied = 0;
+    g_warned = false;
+}
+
 void disconnect(bool notifyPeer, const char* why) {
     if (g_state == State::Off) return;
     if (notifyPeer && net::running()) {
@@ -744,19 +822,10 @@ void disconnect(bool notifyPeer, const char* why) {
     }
     net::stop();
     deleteRemoteEntities();
-    g_failedModelKey = 0;
-    g_spawnBlockedKey = 0;
-    g_remoteOutOfRange = false;
-    g_remoteState = RemoteState::None;
+    resetSessionState();
     g_state = State::Off;
     g_isHost = false;
-    g_clockSynced = false;
-    g_weatherSynced = false;
-    g_weatherApplied = 0;
     g_peerName.clear();
-    g_snapPrev.valid = g_snapLast.valid = false;
-    g_pingMs = -1;
-    g_warned = false;
     if (why) util::notify("Online: %s", why);
     util::log("online: disconnected (%s)", why ? why : "-");
 }
@@ -795,13 +864,15 @@ void startJoin(const std::string& ip, int port) {
 }
 
 void onConnected(const std::string& peerName) {
+    // A fresh session starts from a clean slate (0.2.1): no interpolation state,
+    // no seq baseline, no sync trackers may survive from a previous session -
+    // see resetSessionState() for the reconnect bug that made this necessary.
+    // (The reproduced entities, if any, are the caller's business: the host's
+    // reconnect takeover deletes them before this runs.)
+    resetSessionState();
     g_state = State::Connected;
     g_peerName = peerName.empty() ? "Player 2" : peerName;
     g_lastRecvAt = util::now();
-    g_warned = false;
-    g_clockSynced = false;  // a fresh session: the client syncs its clock on the first snapshot
-    g_weatherSynced = false;
-    g_weatherApplied = 0;
     util::notify("Online: connected to %s", g_peerName.c_str());
     util::log("online: connected, peer '%s', session %u", g_peerName.c_str(), net::sessionId());
 }
@@ -1371,6 +1442,14 @@ void applyRemote(double now) {
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                             FALSE, FALSE, FALSE, -1.0f);
         engine::entity::setHeading(h, cur.heading);
+        if (g_cfg.velocityAssist) {
+            // Velocity Assist (0.2.1): on a snap frame the ped's physics velocity
+            // restarts from the target's velocity too (cur.vel is already
+            // dead-reckoning-guarded, so a stopped peer yields zero), so no stale
+            // velocity can carry the ped away from the placement before the walk
+            // task takes over.
+            ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(cur.vel[0], cur.vel[1], cur.vel[2]));
+        }
         g_lastTaskAt = 0;
         g_remoteStopped = false;
         g_syncState = SyncState::Snap;
@@ -1386,6 +1465,11 @@ void applyRemote(double now) {
     if (peerSpeed < kStopSpeedMps && errH < kStopDeadzoneM) {
         if (!g_remoteStopped) {
             engine::ped::clearTasks(h, false);
+            // Velocity Assist (0.2.1): entering the stop also zeroes the ped's
+            // velocity once, alongside the one-time task clear above, so assist
+            // momentum cannot keep a stopped peer sliding.
+            if (g_cfg.velocityAssist)
+                ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(0.f, 0.f, 0.f));
             g_remoteStopped = true;
         }
         smoothHeading(h, g_remote, cur.heading);
@@ -1449,6 +1533,26 @@ void applyRemote(double now) {
         g_lastTaskAt = now;
         g_lastTaskX = taskPos[0];
         g_lastTaskY = taskPos[1];
+    }
+    // Velocity Assist (0.2.1, see the constants block): while the peer is moving,
+    // the ped's physics velocity is set every frame to the peer's interpolated
+    // velocity plus a capped, error-proportional correction. The walk task above
+    // still owns the gait and the steering; the velocity only helps the ped's
+    // body keep up with where the task is taking it, without ever writing the
+    // position itself (the 0.1.9/0.1.10 lesson: per-frame placement kills the
+    // walk cycle). With the toggle off, nothing here runs and the movement is
+    // exactly 0.2.0's.
+    if (g_cfg.velocityAssist && peerSpeed >= kStopSpeedMps) {
+        float cx = (cur.pos[0] - myPos[0]) * kVelAssistGain;
+        float cy = (cur.pos[1] - myPos[1]) * kVelAssistGain;
+        const float cl = std::sqrt(cx * cx + cy * cy);
+        if (cl > kVelAssistMaxCorrMps) {
+            const float s = kVelAssistMaxCorrMps / cl;
+            cx *= s;
+            cy *= s;
+        }
+        ENTITY::SET_ENTITY_VELOCITY(g_remote,
+                                    game::vec(cur.vel[0] + cx, cur.vel[1] + cy, cur.vel[2]));
     }
     g_syncState = SyncState::Walk;
 }
@@ -1644,6 +1748,20 @@ void pollNet(double now) {
         g_lastRecvAt = now;
         switch (in.type) {
         case netproto::Type::Hello:
+            if (g_state == State::Connected && in.fromNewPeer) {
+                // Reconnect takeover (0.2.1): the peer restarted and is joining
+                // again - from a new address, typically long before the old
+                // session's 10 s silence timeout would fire. The net layer has
+                // already replaced the session (new id, clean seq baselines);
+                // do the same on this side and fall through to the fresh-join
+                // path below, instead of ignoring the HELLO and leaving the
+                // peer frozen in its old session (the reconnect bug).
+                util::log("online: the peer reconnected from a new address (%s:%u); resetting the session",
+                          in.fromIp.c_str(), unsigned(in.fromPort));
+                deleteRemoteEntities();
+                resetSessionState();
+                g_state = State::Listening;
+            }
             if (g_state == State::Listening) {
                 char name[64];
                 netproto::getName(in.hello.name, name, sizeof name);
@@ -1657,6 +1775,13 @@ void pollNet(double now) {
                     seed.pos[0] = mp.x; seed.pos[1] = mp.y; seed.pos[2] = mp.z;
                     spawnRemotePed(seed);  // refined by the first real snapshot
                 }
+            } else if (g_state == State::Connected) {
+                // A HELLO retransmit from the peer of the running session (same
+                // address): our WELCOME never reached them. Answer it again -
+                // ignoring it would leave them retrying until they give up,
+                // while this side believes the session is up.
+                Ped me = game::me();
+                net::sendWelcome(g_cfg.name, game::exists(me) ? game::modelOf(me) : 0);
             }
             break;
         case netproto::Type::Welcome:
@@ -1759,6 +1884,9 @@ int buildMenu() {
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
             g_remoteStopped = false;
             g_directCleared = false;
+        })
+        .toggle("Velocity Assist", &g_cfg.velocityAssist, "Animated (Task) mode only: while the other player is moving, their character's physics velocity is set every frame to their synced velocity plus a small correction towards the target, so it keeps up without the position ever being written directly (writing it killed the walking animation in an earlier build). The walk/run animation still comes from the game's own movement task. On by default; turn it off to compare - off is exactly the previous build's movement. Saved as velocity_assist in online.ini.", [] {
+            saveCfg();
         })
         .action("Player Name", "The name shown over your character on the other player's screen.", [] {
             ui::textInput("Player name", g_cfg.name, [](const std::string& v) {

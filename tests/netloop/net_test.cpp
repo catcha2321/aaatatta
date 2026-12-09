@@ -8,7 +8,14 @@
 //   EVENT -> ACK (and no retransmit after the ACK),
 //   the protocol v3 fields (weather hash, combat flags, Damage EVENT),
 //   the riding flag + seat (0.2.0, still wire v3),
-//   PING -> PONG echo.
+//   PING -> PONG echo,
+//   reconnect (0.2.1): R1 - explicit disconnect and rejoin with restarted sequence
+//   counters (no retransmit of the old session's queued EVENT may leak, the new
+//   session's seq-1 SNAPSHOT must be accepted); R2 - the peer vanishes without a
+//   BYE (the timeout case at wire level) and rejoins from a new port while the
+//   host still holds the old session: the host must replace the session (new id,
+//   clean baselines, old-session packets dropped, seq-1 SNAPSHOT accepted) and a
+//   retransmitted EVENT must be ACKed but delivered only once.
 // Exit code 0 = all checks passed, 1 = a check failed (printed to stdout).
 //
 // Build (from the repository root, in a VS x64 developer prompt):
@@ -74,6 +81,68 @@ struct RawHost {
                reinterpret_cast<const sockaddr*>(&client), int(sizeof client));
     }
     ~RawHost() { if (s != INVALID_SOCKET) closesocket(s); }
+};
+
+// A hand-rolled client endpoint (for the phase where the net layer plays the host).
+// Each instance binds its own ephemeral port on first send, so two instances are
+// two different "addresses" - exactly what a restarted client looks like.
+struct RawClient {
+    SOCKET s = INVALID_SOCKET;
+    sockaddr_in hostAddr{};
+    uint16_t ownPort = 0;
+
+    bool open(uint16_t hostPort) {
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return false;
+        hostAddr.sin_family = AF_INET;
+        hostAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        hostAddr.sin_port = htons(hostPort);
+        return true;
+    }
+    void send(const void* data, size_t len) {
+        sendto(s, static_cast<const char*>(data), int(len), 0,
+               reinterpret_cast<const sockaddr*>(&hostAddr), int(sizeof hostAddr));
+        if (!ownPort) {
+            sockaddr_in me{};
+            int l = int(sizeof me);
+            if (getsockname(s, reinterpret_cast<sockaddr*>(&me), &l) == 0)
+                ownPort = ntohs(me.sin_port);
+        }
+    }
+    int recv(uint8_t* buf, int cap, int ms) {
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(s, &rf);
+        timeval tv{};
+        tv.tv_sec = ms / 1000;
+        tv.tv_usec = (ms % 1000) * 1000;
+        if (select(0, &rf, nullptr, nullptr, &tv) <= 0) return -1;
+        sockaddr_in from{};
+        int fl = int(sizeof from);
+        return recvfrom(s, reinterpret_cast<char*>(buf), cap, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+    }
+    void sendHello(uint32_t seq, const char* name, uint64_t modelKey) {
+        netproto::Hello hello{};
+        netproto::initHeader(hello.h, netproto::Type::Hello, seq, 0);
+        netproto::setName(hello.name, name);
+        hello.pedModelKey = modelKey;
+        send(&hello, sizeof hello);
+    }
+    void sendSnapshot(uint32_t seq, uint32_t session, float x, float y, float z) {
+        netproto::Snapshot snap{};
+        netproto::initHeader(snap.h, netproto::Type::Snapshot, seq, session);
+        snap.pedModelKey = 4242;
+        snap.pos[0] = x; snap.pos[1] = y; snap.pos[2] = z;
+        send(&snap, sizeof snap);
+    }
+    void sendEvent(uint32_t seq, uint32_t session, netproto::EventKind kind, uint64_t a) {
+        netproto::Event ev{};
+        netproto::initHeader(ev.h, netproto::Type::Event, seq, session);
+        ev.kind = uint32_t(kind);
+        ev.a = a;
+        send(&ev, sizeof ev);
+    }
+    ~RawClient() { if (s != INVALID_SOCKET) closesocket(s); }
 };
 
 // Wait until the net layer's inbox yields a packet of the wanted type (or time out).
@@ -320,6 +389,193 @@ int main() {
         }
     }
     check(byeOk, "host receives BYE");
+
+    // ---- Reconnect R1: explicit disconnect, then join again (0.2.1) -------------------------
+    // Regression test for the reconnect bug: after a disconnect, the peer's sequence
+    // counters restart at 1. Nothing of the old session - an un-ACKed EVENT still in
+    // the retransmit queue, the old session id, the old seq baselines - may leak
+    // into the new session, and the new session's snapshots must be accepted even
+    // though their seq is far below the old session's last one.
+    {
+        // Queue an EVENT and never ACK it: it sits in the retransmit queue when we
+        // disconnect. Its first send is expected; no retransmit may follow into
+        // the next session.
+        while (host.recv(buf, sizeof buf, 50, &from) > 0) {}  // drain leftovers (2nd BYE copy)
+        net::sendEvent(netproto::EventKind::ModelChanged, 111, 0);
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool firstTry = false;
+        if (n == int(sizeof(netproto::Event))) {
+            netproto::Event evq{};
+            std::memcpy(&evq, buf, sizeof evq);
+            firstTry = evq.kind == uint32_t(netproto::EventKind::ModelChanged);
+        }
+        check(firstTry, "un-ACKed EVENT is in flight before the disconnect");
+
+        net::stop();
+        check(net::startClient("127.0.0.1", kHostPort, &err), "net layer restarts as client (reconnect)");
+        net::sendHello("NetTest2", 0x1122334455667788ull);
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool helloOk = false;
+        if (n == int(sizeof(netproto::Hello))) {
+            netproto::Hello h2{};
+            std::memcpy(&h2, buf, sizeof h2);
+            helloOk = h2.h.seq == 1;  // tx counters restarted with the new session
+        }
+        check(helloOk, "reconnect HELLO restarts the seq at 1 (and no stale EVENT came first)");
+        host.client = from;  // the restarted client has a new ephemeral port
+        // Give the old EVENT's retry timer (300 ms) room to fire twice: nothing may come.
+        n = host.recv(buf, sizeof buf, 800, &from);
+        check(n == -1, "no retransmit of the old session's EVENT leaks into the new session");
+
+        constexpr uint32_t kSession2 = 0x5678FEDCu;
+        netproto::Welcome welcome2{};
+        netproto::initHeader(welcome2.h, netproto::Type::Welcome, 1, kSession2);
+        netproto::setName(welcome2.name, "RawHost");
+        welcome2.pedModelKey = 0x99AABBCCDDEEFF00ull;
+        host.send(&welcome2, sizeof welcome2);
+        check(waitInbox(netproto::Type::Welcome, 3000, &in) && in.sessionId == kSession2 &&
+                  net::sessionId() == kSession2,
+              "reconnected client adopts the new session id");
+
+        // The new session's first SNAPSHOT has seq 1 - far below the old session's
+        // last received seq (9). It must be stored, not dropped as stale.
+        netproto::Snapshot sB{};
+        netproto::initHeader(sB.h, netproto::Type::Snapshot, 1, kSession2);
+        sB.pedModelKey = 4242;
+        sB.pos[0] = 555.f; sB.pos[1] = 666.f; sB.pos[2] = 20.f;
+        host.send(&sB, sizeof sB);
+        bool okB = false;
+        const auto deadlineB = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineB && !okB) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && gotSeq == 1 && got.pos[0] == 555.f &&
+                got.pos[1] == 666.f)
+                okB = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(okB, "reconnected SNAPSHOT (seq restarted at 1, new position) is accepted, not dropped as stale");
+
+        // A fresh EVENT of the new session restarts its seq at 1 as well.
+        net::sendEvent(netproto::EventKind::Respawned, 0, 0);
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool evOk = false;
+        if (n == int(sizeof(netproto::Event))) {
+            netproto::Event ev2{};
+            std::memcpy(&ev2, buf, sizeof ev2);
+            evOk = ev2.h.seq == 1 && ev2.kind == uint32_t(netproto::EventKind::Respawned);
+            netproto::Ack ack;
+            netproto::initHeader(ack.h, netproto::Type::Ack, ev2.h.seq, kSession2);
+            host.send(&ack, sizeof ack);
+        }
+        check(evOk, "reconnected EVENT restarts the event seq at 1");
+    }
+
+    // ---- Reconnect R2: host side, peer vanishes (timeout equivalent) and rejoins -----------
+    // The net layer now plays the host. Client A connects and pushes its snapshot
+    // seq up to 500, then disappears WITHOUT a BYE - at the wire level that is
+    // what a timeout disconnect looks like. Client B (a restarted A: new ephemeral
+    // port) then says HELLO while the host still holds session 1. The host must
+    // replace the session on the spot: new session id, clean baselines - and B's
+    // snapshots (seq from 1) must flow, where the old code dropped every one of
+    // them against session 1's seq baseline (and its session filter).
+    {
+        constexpr uint16_t kHostPort2 = 27500;
+        net::stop();
+        check(net::startHost(kHostPort2, &err), "net layer restarts as host (reconnect R2)");
+        RawClient a, b;
+        check(a.open(kHostPort2) && b.open(kHostPort2), "raw clients open");
+
+        a.sendHello(1, "ClientA", 4242);
+        check(waitInbox(netproto::Type::Hello, 3000, &in), "host receives A's HELLO");
+        const uint32_t s1 = net::sessionId();
+        check(s1 != 0, "host issues a session id for A");
+        net::sendWelcome("HostSide", 777);
+        n = a.recv(buf, sizeof buf, 3000);
+        bool wOk = false;
+        if (n == int(sizeof(netproto::Welcome))) {
+            netproto::Welcome w{};
+            std::memcpy(&w, buf, sizeof w);
+            wOk = w.h.sessionId == s1;
+        }
+        check(wOk, "A receives WELCOME with session 1");
+
+        a.sendSnapshot(500, s1, 10.f, 20.f, 30.f);
+        bool snapA = false;
+        const auto deadlineA = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineA && !snapA) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && gotSeq == 500 && got.pos[0] == 10.f) snapA = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(snapA, "A's SNAPSHOT (seq 500) is stored");
+        a.sendEvent(41, s1, netproto::EventKind::Damage, 5);
+        check(waitInbox(netproto::Type::Event, 3000, &in) &&
+                  in.event.kind == uint32_t(netproto::EventKind::Damage) && in.event.a == 5,
+              "A's EVENT is delivered");
+
+        // A vanishes (no BYE - the timeout case). B reconnects from a new port.
+        b.sendHello(1, "ClientB", 4242);
+        check(waitInbox(netproto::Type::Hello, 3000, &in) && in.fromNewPeer,
+              "host sees B's HELLO as a new peer (reconnect)");
+        const uint32_t s2 = net::sessionId();
+        check(s2 != 0 && s2 != s1, "host replaces the session id on reconnect");
+        netproto::Snapshot tmp{};
+        uint32_t tmpSeq = 0;
+        check(!net::latestSnapshot(&tmp, &tmpSeq),
+              "old session's buffered SNAPSHOT is cleared on reconnect");
+        net::sendWelcome("HostSide", 777);
+        n = b.recv(buf, sizeof buf, 3000);
+        bool w2Ok = false;
+        if (n == int(sizeof(netproto::Welcome))) {
+            netproto::Welcome w{};
+            std::memcpy(&w, buf, sizeof w);
+            w2Ok = w.h.sessionId == s2;
+        }
+        check(w2Ok, "B receives WELCOME with the new session id");
+
+        // Packets of the dead session are refused now.
+        a.sendSnapshot(501, s1, 11.f, 20.f, 30.f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check(!net::latestSnapshot(&tmp, &tmpSeq), "old-session SNAPSHOT after reconnect is dropped");
+
+        // B's stream restarts at seq 1, far below A's 500: it must be accepted.
+        b.sendSnapshot(1, s2, 555.f, 666.f, 20.f);
+        bool snapB = false;
+        const auto deadlineB2 = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineB2 && !snapB) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && gotSeq == 1 && got.pos[0] == 555.f &&
+                got.pos[1] == 666.f)
+                snapB = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(snapB, "B's SNAPSHOT (seq restarted at 1, new position) is accepted after reconnect");
+
+        // B's first EVENT (seq 1 of the new session) is delivered - the de-dup
+        // baseline was reset, so seq 1 is not mistaken for an old retransmit -
+        // and a retransmit of that same EVENT is ACKed but not delivered twice.
+        b.sendEvent(1, s2, netproto::EventKind::Damage, 9);
+        check(waitInbox(netproto::Type::Event, 3000, &in) &&
+                  in.event.kind == uint32_t(netproto::EventKind::Damage) && in.event.a == 9,
+              "B's EVENT (new session, seq 1) is delivered");
+        n = b.recv(buf, sizeof buf, 3000);  // drain the ACK of the first send
+        bool ack1 = n == int(sizeof(netproto::Ack));
+        b.sendEvent(1, s2, netproto::EventKind::Damage, 9);  // the retransmit
+        n = b.recv(buf, sizeof buf, 3000);
+        bool ack2 = n == int(sizeof(netproto::Ack));
+        check(ack1 && ack2, "both the EVENT and its retransmit are ACKed");
+        bool dupDelivered = false;
+        const auto deadlineDup = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        while (std::chrono::steady_clock::now() < deadlineDup) {
+            net::Inbox extra;
+            if (net::pollInbox(&extra) && extra.type == netproto::Type::Event) dupDelivered = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(!dupDelivered, "retransmitted EVENT is not delivered twice");
+    }
 
     net::stop();
     check(net::packetsSent() > 0 && net::packetsReceived() > 0, "packet counters moved");

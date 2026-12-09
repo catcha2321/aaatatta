@@ -11,6 +11,18 @@
 // seq arrives, at most kEventMaxTries sends in total; after that the event is dropped and
 // a counter is bumped (the game side can only log it - state snapshots keep flowing, so a
 // lost transition event self-heals on the next snapshot in the MVP design).
+// Received EVENTs are de-duplicated per session: a retransmit (its ACK was lost) is ACKed
+// again but delivered to the inbox only once.
+//
+// Session replacement (0.2.1): all per-session state in this layer - sequence counters,
+// the EVENT retransmit queue, the snapshot double buffer's seq baseline, the EVENT
+// receive de-dup baseline - belongs to one session and is reset whenever a session
+// ends (stop) or is replaced. A host replaces its session when a HELLO arrives from
+// an address other than the current peer's while a session is established (the peer
+// restarted and came back from a new ephemeral port, typically before the old
+// session's silence timeout fired): a fresh session id is issued and the state is
+// reset on the spot, so the new session's small sequence numbers are never mistaken
+// for stale packets of the old one.
 #pragma once
 
 #include <cstdint>
@@ -32,6 +44,13 @@ struct Inbox {
     uint32_t pingTickMs = 0;    // Ping / Pong: the tick value carried
     std::string fromIp;         // sender "a.b.c.d"
     uint16_t fromPort = 0;
+    // Hello only, host side: the sender's address differs from the peer address on
+    // file (or none was on file) - i.e. this is a (re)connecting peer, not a HELLO
+    // retransmit from the peer of the running session. When a session was already
+    // established, the net layer has *already* replaced it (new session id, all
+    // per-session state reset) by the time this packet reaches the inbox; the game
+    // side uses the flag to reset its own session state the same way (0.2.1).
+    bool fromNewPeer = false;
 };
 
 enum class Role { None, Host, Client };
