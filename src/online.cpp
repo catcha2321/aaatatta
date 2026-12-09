@@ -20,10 +20,14 @@
 namespace online {
 namespace {
 
-// ---- tuning constants (Phase 1 report, section 5.4) ------------------------------------
-constexpr float kSnapDistanceM = 3.0f;      // on foot: error above this -> teleport (snap)
-constexpr float kTaskDeadbandM = 0.5f;      // on foot: error below this -> stand still
-constexpr float kTaskReissueSec = 0.4;      // min spacing between go-to task reissues (coop)
+// ---- tuning constants (Phase 1 report, section 5.4; stop/drift fixes in 0.1.1) ----------
+constexpr float kSnapDistanceM = 1.75f;     // on foot: horizontal error above this -> teleport (snap). Was 3.0 in 0.1.0; lowered so small errors cannot accumulate (field report: slow drift).
+constexpr float kTaskDeadbandM = 0.5f;      // on foot: error below this and peer idle -> stand still
+constexpr float kStopDeadzoneM = 0.35f;     // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only)
+constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "stopped": no go-to task, and dead reckoning uses zero velocity (foot and vehicle)
+constexpr float kTaskMoveEpsilonM = 0.75f;  // go-to task: reissue at once when the target moved at least this far from the last issued target
+constexpr float kTaskReissueMoveM = 0.25f;  // go-to task: otherwise reissue only when the target moved at least this far ...
+constexpr double kTaskReissueMinSec = 0.2;  // ... and at least this long passed since the last issue (was: 0.4 s spacing / 0.4 m axis move in 0.1.0)
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr double kDeadReckonMaxSec = 0.250; // vehicle: max extrapolation past the last snapshot
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
@@ -44,6 +48,7 @@ struct Settings {
     int joinPort = 27450;
     bool remoteInvincible = true;
     int interpDelayMs = 100;
+    int moveMode = 0;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode)
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -59,6 +64,7 @@ void loadCfg() {
         g_cfg.joinPort = ini.geti("join_port", g_cfg.joinPort);
         g_cfg.remoteInvincible = ini.geti("remote_invincible", 1) != 0;
         g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
+        g_cfg.moveMode = ini.geti("move_mode", 0) != 0 ? 1 : 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -76,6 +82,7 @@ void saveCfg() {
     ini.seti("join_port", g_cfg.joinPort);
     ini.seti("remote_invincible", g_cfg.remoteInvincible ? 1 : 0);
     ini.seti("interp_delay_ms", g_cfg.interpDelayMs);
+    ini.seti("move_mode", g_cfg.moveMode);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -106,6 +113,23 @@ bool g_blipAttached = false;
 uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
 double g_lastTaskAt = 0;       // last TASK_GO_TO_COORD_ANY_MEANS issue time
 float g_lastTaskX = 0, g_lastTaskY = 0;
+bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
+bool g_directCleared = false;  // Direct Lerp mode: tasks were cleared once on entering the mode
+
+// Debug values for the Status menu row, written by applyRemote()/pollNet() every tick.
+enum class SyncState { Idle, Walk, Snap, Direct, Vehicle };
+SyncState g_syncState = SyncState::Idle;
+float g_dbgErrM = 0;         // horizontal distance: reproduced ped vs interpolated target
+float g_dbgPeerSpeed = 0;    // peer's horizontal speed from the newest snapshot (m/s)
+const char* syncStateName() {
+    switch (g_syncState) {
+    case SyncState::Walk: return "Walk";
+    case SyncState::Snap: return "Snap";
+    case SyncState::Direct: return "Direct";
+    case SyncState::Vehicle: return "Vehicle";
+    default: return "Idle";
+    }
+}
 
 // Received snapshots for interpolation: the two newest, with local arrival times.
 struct TimedSnap {
@@ -154,6 +178,19 @@ float dist3(const float a[3], const float b[3]) {
     const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
+// Horizontal (XY) distance: the stop deadzone and the foot snap are judged on this, so a
+// small height difference never keeps a "stopped" peer walking or blocks a snap.
+float dist2D(const float a[3], const float b[3]) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1];
+    return std::sqrt(dx * dx + dy * dy);
+}
+float horizSpeed(const float v[3]) { return std::sqrt(v[0] * v[0] + v[1] * v[1]); }
+// Turn the reproduced ped's heading towards the target by the shortest arc, smoothed
+// per frame (used while stopped and in Direct Lerp mode, where no task turns the ped).
+void smoothHeading(const engine::Handle& h, Ped p, float targetHeading) {
+    const float cur = game::heading(p);
+    engine::entity::setHeading(h, lerpAngle(cur, targetHeading, 0.35f));
+}
 
 // ---- remote entity lifecycle ---------------------------------------------------------------
 void setupRemotePed(Ped p) {
@@ -188,6 +225,9 @@ void deleteRemoteEntities() {
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
     g_remoteWeapon = 0;
+    g_remoteStopped = false;
+    g_directCleared = false;
+    g_lastTaskAt = 0;
     if (game::exists(v)) {
         jobs::post("Online: removing remote vehicle", [v]() mutable {
             Vehicle x = v;
@@ -236,6 +276,9 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_remote = p;
         g_remoteModel = key;
         g_remoteWeapon = 0;
+        g_remoteStopped = false;
+        g_directCleared = false;
+        g_lastTaskAt = 0;
         removeBlip();  // re-attach to the new ped on the next tick
         util::log("online: remote player spawned (model 0x%016llX)", (unsigned long long)key);
     });
@@ -428,6 +471,15 @@ void buildAndSendSnapshot() {
     net::sendSnapshot(s);
 }
 
+// Dead reckoning guard (0.1.1): a peer slower than kStopSpeedMps counts as stopped, so
+// its velocity is zeroed everywhere it would be extrapolated or used to keep the
+// reproduced ped moving. Without this, velocity noise around zero integrated into a
+// constant drift (field report: a stopped peer's character kept walking).
+void killSlowVel(netproto::Snapshot* s) {
+    if (horizSpeed(s->vel) < kStopSpeedMps) { s->vel[0] = 0; s->vel[1] = 0; s->vel[2] = 0; }
+    if (horizSpeed(s->vehVel) < kStopSpeedMps) { s->vehVel[0] = 0; s->vehVel[1] = 0; s->vehVel[2] = 0; }
+}
+
 // ---- receiving: interpolation ------------------------------------------------------------------
 // The position/rotation to show at local time `now`: interpolate between the two newest
 // snapshots at (now - interp delay); past the newest one, extrapolate by its velocity for
@@ -438,11 +490,13 @@ bool sampleRemote(double now, netproto::Snapshot* out, float* alpha) {
     const double t = now - delay;
     if (!g_snapPrev.valid || t >= g_snapLast.at) {
         *out = g_snapLast.s;
+        killSlowVel(out);
         if (alpha) *alpha = 1.f;
         return true;
     }
     if (t <= g_snapPrev.at) {
         *out = g_snapPrev.s;
+        killSlowVel(out);
         if (alpha) *alpha = 0.f;
         return true;
     }
@@ -460,6 +514,7 @@ bool sampleRemote(double now, netproto::Snapshot* out, float* alpha) {
         out->vehVel[i] = B.vehVel[i];
     }
     out->heading = lerpAngle(A.heading, B.heading, a);
+    killSlowVel(out);
     if (alpha) *alpha = a;
     return true;
 }
@@ -500,19 +555,26 @@ void applyRemote(double now) {
                 engine::ped::putInVehicle(h, vh, -1);
             }
             g_remoteInVeh = true;
+            g_remoteStopped = false;
+            g_syncState = SyncState::Vehicle;
             // Dead reckoning: target = newest vehPos + vel * (time since it was taken),
-            // clamped; then snap or place directly (vehicles get no go-to task).
+            // clamped; then snap or place directly (vehicles get no go-to task). A peer
+            // slower than kStopSpeedMps extrapolates with zero velocity (no drift).
             netproto::Snapshot target = cur;
             if (g_snapLast.valid) {
+                float vv[3] = {g_snapLast.s.vehVel[0], g_snapLast.s.vehVel[1], g_snapLast.s.vehVel[2]};
+                if (horizSpeed(vv) < kStopSpeedMps) vv[0] = vv[1] = vv[2] = 0;
+                target.vehVel[0] = vv[0]; target.vehVel[1] = vv[1]; target.vehVel[2] = vv[2];
                 double extra = (now - std::max(0, g_cfg.interpDelayMs) / 1000.0) - g_snapLast.at;
                 if (extra < 0) extra = 0;
                 if (extra > kDeadReckonMaxSec) extra = kDeadReckonMaxSec;
                 for (int i = 0; i < 3; ++i)
-                    target.vehPos[i] = g_snapLast.s.vehPos[i] + g_snapLast.s.vehVel[i] * float(extra);
+                    target.vehPos[i] = g_snapLast.s.vehPos[i] + vv[i] * float(extra);
             }
             const Vector3 vp = game::coords(toEntity(vh));
             const float curPos[3] = {vp.x, vp.y, vp.z};
             const float err = dist3(curPos, target.vehPos);
+            g_dbgErrM = dist2D(curPos, target.vehPos);
             ENTITY::SET_ENTITY_ROTATION(toEntity(vh),
                                         game::vec(target.vehRot[0], target.vehRot[1], target.vehRot[2]), 2, TRUE);
             if (err > kVehSnapDistanceM) {
@@ -533,35 +595,82 @@ void applyRemote(double now) {
         dropRemoteVehicle();
     }
 
-    // On-foot path: hybrid interpolation (Phase 1 report, section 5.4).
+    // On-foot path. All stop/snap decisions use the *horizontal* distance, and a slow
+    // peer (velocity already zeroed by killSlowVel) can never keep the ped walking.
     const Vector3 my = game::coords(g_remote);
     const float myPos[3] = {my.x, my.y, my.z};
-    const float err = dist3(myPos, cur.pos);
-    if (err > kSnapDistanceM) {
+    const float errH = dist2D(myPos, cur.pos);
+    g_dbgErrM = errH;
+    const float peerSpeed = horizSpeed(cur.vel);
+
+    // Direct Lerp mode (menu / move_mode=1): no tasks at all. The interpolated target
+    // is placed verbatim every frame, so nothing can accumulate or wander - the escape
+    // hatch for environments where the go-to task misbehaves.
+    if (g_cfg.moveMode == 1) {
+        if (!g_directCleared) {
+            engine::ped::clearTasks(h, true);
+            g_directCleared = true;
+        }
+        g_remoteStopped = false;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
+                                            FALSE, FALSE, FALSE, -1.0f);
+        smoothHeading(h, g_remote, cur.heading);
+        g_syncState = SyncState::Direct;
+        return;
+    }
+    g_directCleared = false;
+
+    // Hybrid Task mode (Phase 1 report, section 5.4).
+    if (errH > kSnapDistanceM) {
         engine::ped::clearTasks(h, true);
         game::teleport(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]));
         engine::entity::setHeading(h, cur.heading);
         g_lastTaskAt = 0;
+        g_remoteStopped = false;
+        g_syncState = SyncState::Snap;
         return;
     }
     ENTITY::SET_ENTITY_ROTATION(g_remote, game::vec(cur.rot[0], cur.rot[1], cur.rot[2]), 2, TRUE);
-    if (err < kTaskDeadbandM) {
-        if (cur.moveState == netproto::kMoveIdle) engine::ped::standStill(h);
-        engine::entity::setHeading(h, cur.heading);
+
+    // Stop deadzone: close enough AND the peer is (nearly) not moving. Clear the tasks
+    // exactly once on entering the stop, then only keep the heading aligned - issuing
+    // go-to tasks (or clearing every frame) here is what made a stopped peer's
+    // character shuffle on forever in 0.1.0.
+    if (errH < kStopDeadzoneM && peerSpeed < kStopSpeedMps) {
+        if (!g_remoteStopped) {
+            engine::ped::clearTasks(h, false);
+            g_remoteStopped = true;
+        }
+        smoothHeading(h, g_remote, cur.heading);
+        g_syncState = SyncState::Idle;
         return;
     }
+    if (errH < kTaskDeadbandM) {
+        if (cur.moveState == netproto::kMoveIdle) engine::ped::standStill(h);
+        engine::entity::setHeading(h, cur.heading);
+        g_syncState = SyncState::Idle;
+        return;
+    }
+    g_remoteStopped = false;
     // Near: let the game walk/run there so the animation and footwork are its own.
+    // Reissue sparingly (0.1.1): overwriting the task every frame made the ped chase a
+    // jittering target and drift. Reissue at once only for a big target change, else
+    // at most every kTaskReissueMinSec and only for a real change.
     const float speed = cur.moveState == netproto::kMoveSprint ? 3.0f
                         : cur.moveState == netproto::kMoveRun ? 2.0f
                         : cur.moveState == netproto::kMoveWalk ? 1.0f : 2.0f;
-    const bool moved = std::fabs(cur.pos[0] - g_lastTaskX) > 0.4f || std::fabs(cur.pos[1] - g_lastTaskY) > 0.4f;
-    if (moved || now - g_lastTaskAt > kTaskReissueSec) {
+    const float lastTarget[3] = {g_lastTaskX, g_lastTaskY, 0};
+    const float targetMoved = dist2D(lastTarget, cur.pos);
+    const bool bigMove = g_lastTaskAt == 0 || targetMoved >= kTaskMoveEpsilonM;
+    const bool timedMove = now - g_lastTaskAt >= kTaskReissueMinSec && targetMoved >= kTaskReissueMoveM;
+    if (bigMove || timedMove) {
         TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                          speed, Entity{}, FALSE, 0, 0.f);
         g_lastTaskAt = now;
         g_lastTaskX = cur.pos[0];
         g_lastTaskY = cur.pos[1];
     }
+    g_syncState = SyncState::Walk;
 }
 
 // Blip + overhead name for the reproduced ped.
@@ -623,6 +732,7 @@ void pollNet(double now) {
             g_snapLast = TimedSnap{s, now, true};
             g_lastSnapSeq = seq;
             g_lastRecvAt = now;
+            g_dbgPeerSpeed = (s.flags & netproto::kFlagInVehicle) ? horizSpeed(s.vehVel) : horizSpeed(s.vel);
             g_warned = false;
             if (g_state == State::Connected) {
                 if (s.pedModelKey && !game::exists(g_remote)) spawnRemotePed(s);
@@ -709,7 +819,7 @@ int buildMenu() {
         .action("Disconnect", "Leave the session and remove the other player's character from your game.", [] {
             disconnect(true, "disconnected");
         })
-        .info("Status", "Session state, the other player's name, distance and ping.", [] {
+        .info("Status", "Session state, the other player's name, distance and ping, plus sync debug: error to the target position, the peer's speed and the current sync state.", [] {
             switch (g_state) {
             case State::Listening: return util::fmt("Hosting on UDP %d - waiting...", g_cfg.hostPort);
             case State::Connecting: return std::string("Joining...");
@@ -718,10 +828,18 @@ int buildMenu() {
                 if (game::exists(g_remote) && game::exists(game::me()))
                     d = game::dist(game::coords(g_remote), game::coords(game::me()));
                 const std::string ping = g_pingMs >= 0 ? util::fmt("%d ms", g_pingMs) : std::string("-");
-                return util::fmt("Connected: %s - %.0f m - ping %s", g_peerName.c_str(), d, ping.c_str());
+                return util::fmt("Connected: %s - %.0f m - ping %s | err %.2f m | peer %.2f m/s | %s",
+                                 g_peerName.c_str(), d, ping.c_str(), g_dbgErrM, g_dbgPeerSpeed,
+                                 syncStateName());
             }
             default: return std::string("Off");
             }
+        })
+        .list("Movement Mode", &g_cfg.moveMode, {"Hybrid Task", "Direct Lerp"}, "Hybrid Task lets the game walk the other player's character (natural animation, can drift). Direct Lerp places it on the synced position every frame (no drift, no walking animation). Saved as move_mode in online.ini.", [] {
+            saveCfg();
+            g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
+            g_remoteStopped = false;
+            g_directCleared = false;
         })
         .action("Player Name", "The name shown over your character on the other player's screen.", [] {
             ui::textInput("Player name", g_cfg.name, [](const std::string& v) {

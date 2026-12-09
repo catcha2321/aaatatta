@@ -138,6 +138,7 @@ in the artifact). Keys:
 | `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game | `1` |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
+| `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the synced position every frame; use if Hybrid drifts) | `0` |
 
 ## Notes / known limits of the MVP
 
@@ -147,8 +148,11 @@ in the artifact). Keys:
   Its code remains in `src/coop.cpp` as the reference the online reproduction is built on.
 - The rest of the Friendzone/Kerosene menu (player, vehicles, weapons, world, …) is intact
   and works as in the base mod.
-- Real two-machine gameplay has not been hardware-verified yet; the CI-verified parts are
-  the build and the net-layer loopback test.
+- Two-machine gameplay was field-tested on 0.1.0 (connect + basic sync OK). 0.1.1 fixes
+  the drift / never-stops issues found there (stop deadzone, slower task reissue, tighter
+  snap, optional Direct Lerp mode, sync debug in the Status row) and still needs a
+  two-machine re-check; the CI-verified parts are the build and the net-layer loopback
+  test.
 
 ## Credits and licence
 
