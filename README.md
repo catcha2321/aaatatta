@@ -32,17 +32,24 @@ traversal (use a LAN or a virtual LAN such as Tailscale), 3+ players, voice.
   script fiber (`online::tick`), with received snapshots handed over through a
   mutex-guarded double buffer. Entity creation goes through the worker fiber (`jobs::post`).
 - Reproduction: the remote ped is a locally spawned ped (same setup as the base mod's local
-  co-op Player 2: mission entity, same relationship group, law flags stripped, 400 HP,
-  events ignored, **invincible by default**). The ped is only kept within **180 m** of
+  co-op Player 2: mission entity, law flags stripped, 400 HP). With PvP off it joins your
+  relationship group, ignores events and is invincible; with PvP on it is made a neutral,
+  targetable ped instead (see the PvP section below). The ped is only kept within **180 m** of
   you (removed past **200 m**, where its area may not be loaded and it would fall through
   the ground; the map blip keeps following the peer's position meanwhile). A per-tick
   watch respawns it if the game despawns it or it falls out of the world. If the peer's
   model does not load within 2 s, the ped is built from **your own model** as a fallback
   (the failed key is logged to `ViceHook.log` and not retried until the peer's model
   changes). The menu's **RemotePed** row shows the ped's existence, handle, model key,
-  distance and spawn state for debugging. On foot it uses a **hybrid interpolation**:
-  close range → the game walks it with `TASK_GO_TO_COORD_ANY_MEANS` (so the animation is the
-  game's own); error > 3 m → teleport snap. Vehicles are placed by rotation + velocity with
+  distance and spawn state for debugging. On foot the default **Animated** movement
+  (`move_mode=0`) walks/runs the ped with `TASK_GO_STRAIGHT_TO_COORD` towards a point
+  predicted 0.4 s ahead of the interpolated target (lead clamped to 2 m, task speed =
+  the peer's speed clamped to 1.0–3.5 m/s, reissued at most every 200 ms), so the gait
+  is the game's own; only an error of 1.5 m or more is corrected by direct placement
+  (`SET_ENTITY_COORDS_NO_OFFSET`, so the Z stays exact), and a stopped peer is halted
+  with a one-time task clear inside 0.4 m. The alternative **Direct Lerp** mode
+  (`move_mode=1`) places the ped on the interpolated position every frame instead —
+  exact, but it slides with no walking animation. Vehicles are placed by rotation + velocity with
   **dead reckoning** (extrapolation capped at 250 ms), snapping past 5 m of error. All
   heading/rotation interpolation is **shortest-angle** (wrapped, so crossing 0°/360° never
   spins the long way around).
@@ -144,6 +151,24 @@ is off. Note there is no forced hit-reaction/ragdoll on the receiving side - thi
 native list has no `SET_PED_TO_RAGDOLL`-style native - so a synced hit only changes
 health.
 
+Since 0.1.6, PvP on also runs an explicit **friendly-lock washout** on the reproduced
+ped at spawn (and on every PvP toggle, which rebuilds the ped): it is removed from
+your ped group (`REMOVE_PED_FROM_GROUP`), its relationship group *and* default group
+are overwritten with the neutral civilian group `CIVMALE`, non-temporary events are
+un-blocked, and damage/ragdoll are explicitly allowed (`SET_ENTITY_CAN_BE_DAMAGED`,
+`SET_PED_CAN_RAGDOLL`). This is needed because the base spawn setup otherwise leaves
+the ped a protected friendly (your relationship group, events blocked) that cannot be
+targeted or grappled. There is **no friendly-fire switch to flip instead**: this
+build's native list has no `SET_CAN_ATTACK_FRIENDLY`, no
+`NETWORK_SET_FRIENDLY_FIRE_OPTION`, and no `SET_PED_CAN_BE_TARGETTED(_BY_PLAYER)` —
+making the remote ped itself neutral and damageable is the whole mechanism. The
+before/after group hashes and the ped's relation to you are written to `ViceHook.log`
+(`online: pvp unlock: ...`) on every spawn. Whether the protagonist models (Jason /
+Lucia) carry an extra hard lock beyond their relationship group cannot be decided
+from code; if the log shows the ped's original group already equalled yours, the
+overwrite above is the fix — if it still cannot be targeted with a neutral group,
+check that log line and report it.
+
 ## Testing
 
 - **Net layer only (one PC, no game):** `tests\netloop\build_net_test.bat` builds
@@ -170,7 +195,7 @@ in the artifact). Keys:
 | `join_ip` / `join_port` | Last join target (the Join dialog's initial value) | `127.0.0.1` / `27450` |
 | `remote_invincible` | `1`: the reproduced player takes no damage in your game. Effective invincibility is this OR PvP Mode off | `0` (since 0.1.5) |
 | `interp_delay_ms` | Receive-side interpolation delay | `100` |
-| `move_mode` | `0`: Hybrid Task (game walks the reproduced player), `1`: Direct Lerp (placed on the interpolated position every frame; no walking animation, but the position itself glides at the peer's real speed) | `1` (Direct Lerp, since 0.1.3) |
+| `move_mode` | `0`: Animated (Task) — the game walks/runs the reproduced player towards a predicted point (real gait; direct placement only corrects a drift of 1.5 m or more), `1`: Direct Lerp (placed on the interpolated position every frame; smooth and exact, but slides with no walking animation) | `0` (Animated, since 0.1.6) |
 | `sync_time` | `1`: the client matches the host's time of day (on connect, then whenever the drift reaches a game minute) | `1` |
 | `sync_weather` | `1`: the client matches the host's weather (on connect, then whenever it changes) | `1` |
 | `pvp_mode` | `1`: players can fight and damage each other; attack animations and damage are synced | `1` |
@@ -200,11 +225,16 @@ in the artifact). Keys:
   weather sync and PvP (attack-animation playback and damage sync; PvP Mode on and
   Remote Player Invincible off by default), and raises the protocol to **v3 -
   both sides must run 0.1.5**; a 0.1.4-or-older build cannot join a 0.1.5 session.
-  All still need a two-machine
+  0.1.6 (protocol unchanged, still v3) replaces the on-foot Hybrid Task mode with the
+  new **Animated (Task)** mode as the default — the ped walks/runs with its own gait
+  to a predicted point instead of sliding under per-frame placement — and adds the
+  PvP friendly-lock washout described above (a field test had shown the other player
+  stuck as an untargetable friendly). All still need a two-machine
   re-check; the CI-verified parts are the build and the net-layer loopback test.
 - Note for existing installs: if your `mods\Multiplay\online.ini` already contains a
-  `move_mode=0` line (written by 0.1.2 or earlier), the new Direct Lerp default does
-  not apply - switch it in the menu (Online Co-op → Movement Mode) or delete that line.
+  `move_mode=1` line (written by 0.1.3–0.1.5, when Direct Lerp was the default), the
+  new Animated default does not apply - switch it in the menu (Online Co-op →
+  Movement Mode) or delete that line.
 
 ## Credits and licence
 

@@ -22,13 +22,19 @@ namespace online {
 namespace {
 
 // ---- tuning constants (Phase 1 report, section 5.4; stop/drift fixes in 0.1.1) ----------
-constexpr float kSnapDistanceM = 1.75f;     // on foot: horizontal error above this -> teleport (snap). Was 3.0 in 0.1.0; lowered so small errors cannot accumulate (field report: slow drift).
-constexpr float kTaskDeadbandM = 0.5f;      // on foot: error below this and peer idle -> stand still
-constexpr float kStopDeadzoneM = 0.35f;     // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only)
+constexpr float kStopDeadzoneM = 0.4f;      // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only). Was 0.35 up to 0.1.5.
 constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "stopped": no go-to task, and dead reckoning uses zero velocity (foot and vehicle)
-constexpr float kTaskMoveEpsilonM = 0.75f;  // go-to task: reissue at once when the target moved at least this far from the last issued target
-constexpr float kTaskReissueMoveM = 0.25f;  // go-to task: otherwise reissue only when the target moved at least this far ...
-constexpr double kTaskReissueMinSec = 0.2;  // ... and at least this long passed since the last issue (was: 0.4 s spacing / 0.4 m axis move in 0.1.0)
+// Animated (Task) movement, 0.1.6: the ped walks/runs itself to a point predicted
+// ahead of the synced target, so it has a real gait; only a large error is corrected
+// by direct placement (SET_ENTITY_COORDS_NO_OFFSET, so the Z stays exact).
+constexpr double kAnimLeadSec = 0.4;        // prediction lead: target + velocity * this many seconds
+constexpr float kAnimLeadMaxM = 2.0f;       // ... with the lead distance clamped to this
+constexpr float kAnimCorrectM = 1.5f;       // horizontal error at/above this -> soft correction by direct placement, task state reset
+constexpr double kAnimReissueSec = 0.2;     // walk task: minimum spacing between reissues ...
+constexpr float kAnimReissueMoveM = 0.5f;   // ... and the predicted point must have moved at least this far
+constexpr float kAnimJumpM = 1.0f;          // predicted point jumped at least this far -> reissue at once, ignoring the spacing
+constexpr float kAnimSpeedMin = 1.0f;       // walk task speed parameter clamp (walk / jog / sprint is the value itself)
+constexpr float kAnimSpeedMax = 3.5f;
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
@@ -58,7 +64,7 @@ struct Settings {
     int joinPort = 27450;
     bool remoteInvincible = false;  // extra protection on top of PvP Mode; OFF by default since 0.1.5 (was on in 0.1.4 and earlier)
     int interpDelayMs = 100;
-    int moveMode = 1;  // 0 = Hybrid Task, 1 = Direct Lerp (online.ini move_mode); Direct is the default since 0.1.3 (Hybrid stuttered on real hardware)
+    int moveMode = 0;  // 0 = Animated (Task), 1 = Direct Lerp (online.ini move_mode); Animated is the default since 0.1.6 (Direct Lerp slid the ped around with no gait)
     bool syncTime = true;  // client matches the host's clock (online.ini sync_time); on by default
     bool syncWeather = true;  // client matches the host's weather (online.ini sync_weather); on by default
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
@@ -77,7 +83,7 @@ void loadCfg() {
         g_cfg.joinPort = ini.geti("join_port", g_cfg.joinPort);
         g_cfg.remoteInvincible = ini.geti("remote_invincible", 0) != 0;
         g_cfg.interpDelayMs = ini.geti("interp_delay_ms", 100);
-        g_cfg.moveMode = ini.geti("move_mode", 1) != 0 ? 1 : 0;
+        g_cfg.moveMode = ini.geti("move_mode", 0) != 0 ? 1 : 0;
         g_cfg.syncTime = ini.geti("sync_time", 1) != 0;
         g_cfg.syncWeather = ini.geti("sync_weather", 1) != 0;
         g_cfg.pvpMode = ini.geti("pvp_mode", 1) != 0;
@@ -142,7 +148,7 @@ bool g_remoteInVeh = false;
 int g_blip = 0;
 bool g_blipAttached = false;
 uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
-double g_lastTaskAt = 0;       // last TASK_GO_TO_COORD_ANY_MEANS issue time
+double g_lastTaskAt = 0;       // last Animated-mode walk task issue time (0 = none issued)
 float g_lastTaskX = 0, g_lastTaskY = 0;
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
 bool g_directCleared = false;  // Direct Lerp mode: tasks were cleared once on entering the mode
@@ -250,24 +256,73 @@ void smoothHeading(const engine::Handle& h, Ped p, float targetHeading) {
     engine::entity::setHeading(h, lerpAngle(cur, targetHeading, 0.35f));
 }
 
+// ---- PvP targetability (0.1.6) --------------------------------------------------------------
+// Field report: with PvP on, aiming at the other player still showed the "cannot
+// attack a friendly" crosshair and neither gunfire nor grappling worked. The washout
+// below undoes everything in the spawn setup that can make a ped a protected
+// friendly, using only natives that exist in this build's natives.h:
+//   - the ped is taken out of the local player's ped group (REMOVE_PED_FROM_GROUP)
+//   - its relationship group AND its default (home) group are set to the neutral
+//     civilian group CIVMALE (the same joaat premise bodyguards.cpp relies on for
+//     COP: GTA V group names hash the same in this game)
+//   - non-temporary events are explicitly un-blocked (the PvP-off path blocks them
+//     via ignoreEvents, which also pins the ped's current task)
+//   - damage and ragdoll are explicitly allowed (SET_ENTITY_CAN_BE_DAMAGED,
+//     SET_PED_CAN_RAGDOLL - invincibility itself stays with effectiveInvincible())
+// There is no SET_CAN_ATTACK_FRIENDLY / NETWORK_SET_FRIENDLY_FIRE_OPTION and no
+// SET_PED_CAN_BE_TARGETTED(_BY_PLAYER) in this natives.h (only
+// SET_PED_CAN_BE_TARGETED_WHEN_INJURED, which is a different thing), so there is no
+// friendly-fire switch to flip on the local player: making the *remote ped* a
+// neutral, damageable non-group-member is the whole mechanism. Whether the
+// protagonist models (Jason / Lucia) carry an extra hard lock beyond their
+// relationship group cannot be decided from code - the before/after group hashes
+// and relationTo values are logged so a field test can tell: if the ped's original
+// group already equals the local player's group, the group overwrite is the fix;
+// if it still cannot be targeted with a neutral group, the lock lives elsewhere.
+void applyPvpUnlock(Ped p) {
+    const engine::Handle h = toHandle(p), me = toHandle(game::me());
+    const bool haveMe = game::exists(game::me());
+    const uint32_t neutral = util::joaat("CIVMALE");
+    const uint32_t groupBefore = engine::ped::side(h);
+    const uint32_t homeBefore = engine::ped::homeSide(h);
+    const int relBefore = haveMe ? engine::ped::relationTo(h, me) : -999;
+    engine::ped::leaveGroup(h);
+    engine::ped::setSide(h, neutral);
+    engine::ped::setHomeSide(h, neutral);
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, FALSE);
+    ENTITY::SET_ENTITY_CAN_BE_DAMAGED(p, TRUE);
+    engine::ped::setRagdoll(h, true);
+    util::log("online: pvp unlock: group 0x%08X -> 0x%08X, home 0x%08X -> 0x%08X, "
+              "relationTo(player) %d -> %d (player group 0x%08X)",
+              groupBefore, engine::ped::side(h), homeBefore, engine::ped::homeSide(h),
+              relBefore, haveMe ? engine::ped::relationTo(h, me) : -999,
+              haveMe ? engine::ped::side(me) : 0);
+}
+
 // ---- remote entity lifecycle ---------------------------------------------------------------
 void setupRemotePed(Ped p) {
     // coop.cpp setUp(), with "ours" always true: the remote ped is always one we made.
     const engine::Handle h = toHandle(p), me = toHandle(game::me());
     engine::entity::keep(h);
-    // Side: with PvP off the ped joins the local player's relationship group, so the
-    // game treats it as a friendly (the 0.1.4 behaviour). With PvP on it keeps its
-    // model's own group, so the two players can target and hit each other normally.
-    // stripLaw is not a relationship setting - it only stops police/guard models from
-    // running law behaviour - so it stays in both modes.
-    if (!g_cfg.pvpMode) engine::ped::setSide(h, engine::ped::side(me));
+    // Side / events: with PvP off the ped joins the local player's relationship
+    // group and ignores events, so the game treats it as a protected friendly (the
+    // 0.1.4 behaviour). With PvP on, applyPvpUnlock() makes it a neutral,
+    // targetable ped instead - and ignoreEvents is NOT called, because blocking
+    // non-temporary events also blocks the hit reactions PvP needs.
+    // stripLaw is not a relationship setting - it only stops police/guard models
+    // from running law behaviour - so it stays in both modes.
+    if (g_cfg.pvpMode) {
+        applyPvpUnlock(p);
+    } else {
+        engine::ped::setSide(h, engine::ped::side(me));
+        engine::ped::ignoreEvents(h);
+    }
     engine::ped::stripLaw(h);
     engine::entity::setHealth(h, 400);
     ENTITY::SET_ENTITY_VISIBLE(p, TRUE);
     ENTITY::RESET_ENTITY_ALPHA(p);
     ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
     ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
-    engine::ped::ignoreEvents(h);
     engine::entity::setInvincible(h, effectiveInvincible());
     engine::ped::clearTasks(h, false);
 }
@@ -930,10 +985,10 @@ void applyRemote(double now) {
         }
     }
 
-    // Direct Lerp mode (menu / move_mode=1, the default since 0.1.3): no tasks at all.
-    // The interpolated target is placed verbatim every frame, so nothing can accumulate
-    // or wander; the target itself glides at the peer's real speed, which is what keeps
-    // the walk/run feel - the ped just has no gait animation of its own.
+    // Direct Lerp mode (menu / move_mode=1): no tasks at all. The interpolated target
+    // is placed verbatim every frame, so nothing can accumulate or wander; the target
+    // itself glides at the peer's real speed - but the ped has no gait animation of
+    // its own (it slides), which is why Animated (below) is the default since 0.1.6.
     if (g_cfg.moveMode == 1) {
         if (!g_directCleared) {
             engine::ped::clearTasks(h, true);
@@ -952,13 +1007,18 @@ void applyRemote(double now) {
     }
     g_directCleared = false;
 
-    // Hybrid Task mode (Phase 1 report, section 5.4).
-    if (errH > kSnapDistanceM) {
+    // Animated (Task) mode (menu / move_mode=0, the default since 0.1.6; replaces the
+    // old Hybrid Task mode). The ped walks/runs itself with TASK_GO_STRAIGHT_TO_COORD
+    // - straight-line, so it does not pathfind around obstacles and wander off the
+    // synced path the way TASK_GO_TO_COORD_ANY_MEANS could - towards a point
+    // predicted ahead of the interpolated target, so its gait is the game's own.
+    // Direct placement is kept only as a soft correction for a large error, and it
+    // is NO_OFFSET: SET_ENTITY_COORDS adds a feet-based offset, so a centre-coords Z
+    // from GET_ENTITY_COORDS landed ~1 m high and the ped fell after every snap -
+    // and the fall pushed the error back over the threshold, so snap -> float ->
+    // fall cycled forever (0.1.3 field report).
+    if (errH >= kAnimCorrectM) {
         engine::ped::clearTasks(h, true);
-        // NO_OFFSET, not game::teleport: SET_ENTITY_COORDS adds a feet-based offset, so
-        // a centre-coords Z from GET_ENTITY_COORDS landed ~1 m high and the ped fell
-        // after every snap - and the fall pushed the error back over the snap threshold,
-        // so snap -> float -> fall cycled forever (0.1.3 field report).
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                             FALSE, FALSE, FALSE, -1.0f);
         engine::entity::setHeading(h, cur.heading);
@@ -967,13 +1027,12 @@ void applyRemote(double now) {
         g_syncState = SyncState::Snap;
         return;
     }
-    ENTITY::SET_ENTITY_ROTATION(g_remote, game::vec(cur.rot[0], cur.rot[1], cur.rot[2]), 2, TRUE);
 
     // Stop deadzone: close enough AND the peer is (nearly) not moving. Clear the tasks
     // exactly once on entering the stop, then only keep the heading aligned - issuing
     // go-to tasks (or clearing every frame) here is what made a stopped peer's
     // character shuffle on forever in 0.1.0.
-    if (errH < kStopDeadzoneM && peerSpeed < kStopSpeedMps) {
+    if (peerSpeed < kStopSpeedMps && errH < kStopDeadzoneM) {
         if (!g_remoteStopped) {
             engine::ped::clearTasks(h, false);
             g_remoteStopped = true;
@@ -982,30 +1041,38 @@ void applyRemote(double now) {
         g_syncState = SyncState::Idle;
         return;
     }
-    if (errH < kTaskDeadbandM) {
-        if (cur.moveState == netproto::kMoveIdle) engine::ped::standStill(h);
-        engine::entity::setHeading(h, cur.heading);
-        g_syncState = SyncState::Idle;
-        return;
-    }
     g_remoteStopped = false;
-    // Near: let the game walk/run there so the animation and footwork are its own.
-    // Reissue sparingly (0.1.1): overwriting the task every frame made the ped chase a
-    // jittering target and drift. Reissue at once only for a big target change, else
-    // at most every kTaskReissueMinSec and only for a real change.
-    const float speed = cur.moveState == netproto::kMoveSprint ? 3.0f
-                        : cur.moveState == netproto::kMoveRun ? 2.0f
-                        : cur.moveState == netproto::kMoveWalk ? 1.0f : 2.0f;
-    const float lastTarget[3] = {g_lastTaskX, g_lastTaskY, 0};
-    const float targetMoved = dist2D(lastTarget, cur.pos);
-    const bool bigMove = g_lastTaskAt == 0 || targetMoved >= kTaskMoveEpsilonM;
-    const bool timedMove = now - g_lastTaskAt >= kTaskReissueMinSec && targetMoved >= kTaskReissueMoveM;
-    if (bigMove || timedMove) {
-        TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
-                                         speed, Entity{}, FALSE, 0, 0.f);
+
+    // Predicted point: the interpolated target led by the peer's velocity, so the
+    // ped is always walking *towards where the peer is heading*, not chasing where
+    // they were. The lead is clamped so a fast peer cannot push the aim point far
+    // past the synced position. A peer who has stopped but is not yet inside the
+    // deadzone is walked the rest of the way to the target itself, at walk speed.
+    float predicted[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
+    float taskSpeed = 1.0f;
+    if (peerSpeed >= kStopSpeedMps) {
+        float lead = peerSpeed * float(kAnimLeadSec);
+        if (lead > kAnimLeadMaxM) lead = kAnimLeadMaxM;
+        predicted[0] += cur.vel[0] / peerSpeed * lead;
+        predicted[1] += cur.vel[1] / peerSpeed * lead;
+        taskSpeed = std::max(kAnimSpeedMin, std::min(kAnimSpeedMax, peerSpeed));
+    }
+    // Reissue sparingly: overwriting the task every frame makes the ped chase a
+    // jittering target and drift. A big jump of the predicted point reissues at
+    // once; otherwise at most every kAnimReissueSec and only for a real move.
+    const float lastIssued[3] = {g_lastTaskX, g_lastTaskY, 0};
+    const float predMoved = dist2D(lastIssued, predicted);
+    const bool jumped = g_lastTaskAt != 0 && predMoved >= kAnimJumpM;
+    const bool timed = g_lastTaskAt == 0 ||
+                       (now - g_lastTaskAt >= kAnimReissueSec && predMoved >= kAnimReissueMoveM);
+    if (jumped || timed) {
+        // Argument pattern as in lab.cpp's walk test: speed in m/s (the value itself
+        // is walk / jog / sprint), a long task timeout, 0.5 m stopping range.
+        TASK::TASK_GO_STRAIGHT_TO_COORD(g_remote, predicted[0], predicted[1], predicted[2],
+                                        taskSpeed, Any(20000), 0, Any(0), 0.5f, 0.f, 0);
         g_lastTaskAt = now;
-        g_lastTaskX = cur.pos[0];
-        g_lastTaskY = cur.pos[1];
+        g_lastTaskX = predicted[0];
+        g_lastTaskY = predicted[1];
     }
     g_syncState = SyncState::Walk;
 }
@@ -1309,7 +1376,7 @@ int buildMenu() {
                              (unsigned long long)(ex ? g_remote.a : 0),
                              (unsigned long long)want, fb.c_str(), d, st);
         })
-        .list("Movement Mode", &g_cfg.moveMode, {"Hybrid Task", "Direct Lerp"}, "Direct Lerp (default) places the other player's character on the interpolated position every frame (smooth, no walking animation). Hybrid Task lets the game walk it there instead (natural animation, can drift or stutter). Saved as move_mode in online.ini.", [] {
+        .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards a point predicted ahead of the synced position, and only corrects the position directly when it drifts 1.5 m or more. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
             g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
             g_remoteStopped = false;
