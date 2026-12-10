@@ -100,6 +100,26 @@ constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped
 constexpr float kTaskLeadMoveSec = 1.0f;    // 0.2.0: lead time while the peer is moving (peer speed x this = lead distance)
 constexpr float kTaskLeadMoveMaxM = 5.0f;   // 0.2.0: the moving lead is clamped to this length (horizontal)
 constexpr float kTaskLeadMoveMinMps = 0.5f; // 0.2.0: peer horizontal speed at/above this counts as "moving" for the long lead
+// Far-target mode (0.5.3): the 0.2.0 lead (at most 5 m) plus the 0.5.2
+// continuation rule (re-issue at 2 m remaining) still cycled a running peer's
+// ped through run -> arrive-decelerate -> re-issue: the target sat only a few
+// metres ahead, so roughly every 3 m of running the ped entered the go-to
+// task's own arrival-deceleration zone, shed its gait, and only then was the
+// task re-issued - the field test still showed "moves, stops, moves, stops"
+// (with Velocity Assist on and off alike, so the assist is not the cause).
+// While the peer is actually running (peerMoving, see applyRemote), the task
+// target now sits kTaskFarLeadM ahead of the interpolated position along the
+// SMOOTHED travel direction, and the task is re-issued early, once the ped
+// closes to kTaskFarReissueM of that far target - the ped never enters the
+// arrival zone at all. Entry/exit uses speed hysteresis (in at
+// kTaskLeadMoveMinMps, out below kTaskFarExitMps, and out whenever the move
+// state leaves walk/run/sprint) so the target basis cannot flap at the
+// boundary; a mode change re-issues once (reason "reset" in the log below).
+// At low speed / stopped, the existing short leads above apply unchanged.
+constexpr float kTaskFarLeadM = 18.0f;      // 0.5.3: far-target distance ahead of the interpolated position while the peer is running
+constexpr float kTaskFarReissueM = 9.0f;    // 0.5.3: in far mode, re-issue once the ped closes to within this of the issued far target (the near_goal reason)
+constexpr float kTaskFarExitMps = 0.3f;     // 0.5.3: far mode exits below this peer horizontal speed (entry is kTaskLeadMoveMinMps); the 0.3-0.5 band is the hysteresis
+constexpr int kDirSmoothFrames = 5;         // 0.5.3: travel-direction smoothing window: this many recent per-tick interpolated-velocity samples are averaged (see pushDirSample)
 constexpr float kTaskBoostPerMeter = 0.2f;  // 0.1.9: task speed boost per metre of horizontal error (factor = 1 + min(err, kFootSnapDistanceM) * this, so at most 2x)
 constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed never exceeds this
 // Velocity Assist (0.2.1): the "Direct Lerp + walk animation" idea cannot be built
@@ -353,6 +373,28 @@ double g_lastTaskAt = 0;       // last Animated-mode walk task issue time (0 = n
 float g_lastTaskX = 0, g_lastTaskY = 0;
 float g_lastTaskDirX = 0, g_lastTaskDirY = 0;  // task continuation (0.5.2): the peer's horizontal travel direction (unit) when the running task was issued
 bool g_lastTaskDirValid = false;               // task continuation (0.5.2): false when the peer was too slow at issue time for a direction to exist (counts as "unchanged")
+bool g_lastTaskFar = false;                    // far-target mode (0.5.3): the running task was issued with a far target (a mode mismatch at the issue site re-issues)
+// Task reissue reasons (0.5.3): every TASK_GO_TO_COORD_ANY_MEANS issue is
+// logged with one of these, so a field report can show whether a running
+// peer's reissues are the benign far-mode near_goal rhythm or something
+// misfiring (dir_change / stall tripping on packet jitter). Issues that
+// follow an invalidation carry the reason the invalidation recorded in
+// g_taskPendingReason; issues decided at the issue site itself compute
+// theirs there (near_goal / dir_change / stall).
+enum class TaskIssueReason { None, First, NearGoal, DirChange, Stall, Resume, Snap, Reset };
+TaskIssueReason g_taskPendingReason = TaskIssueReason::First;  // why the next fresh issue happens (set by invalidateTaskIssue; First until anything invalidates)
+double g_lastTaskCallAt = 0;   // when the go-to task was last actually called (never invalidated: the reissue log's "after" baseline)
+bool g_taskFarMode = false;    // far-target mode (0.5.3): hysteresis state, entered/exited in the lead block of applyRemote
+// Travel-direction smoothing (0.5.3): a ring buffer of the peer's recent
+// interpolated horizontal velocity samples (one per applyRemote tick that
+// reaches the task path). The far target and the dir_change judgement both
+// use the average, so one jittered snapshot cannot swing either. Averaging
+// the velocity vectors themselves weights slow samples down naturally: a
+// near-stopped frame contributes a near-zero vector, not a wild direction.
+float g_dirSmoothX[kDirSmoothFrames] = {};
+float g_dirSmoothY[kDirSmoothFrames] = {};
+int g_dirSmoothHead = 0;   // next write slot
+int g_dirSmoothCount = 0;  // samples currently held (<= kDirSmoothFrames)
 float g_taskStallRefX = 0, g_taskStallRefY = 0;  // stall heuristic (0.5.2): the ped position the current stillness window is measured from ...
 double g_taskStallRefAt = 0;                     // ... and when that window started (0 = no window running)
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
@@ -372,14 +414,65 @@ uint32_t g_lastGroupDriftSide = 0, g_lastGroupDriftHome = 0;  // PvP group upkee
 bool g_lastGroupDriftStuck = false; // PvP group upkeep: the last logged drift did not take the re-apply
 bool g_remoteOutOfRange = false;    // peer is outside spawn range: no ped/vehicle is kept (blip only)
 
+const char* taskIssueReasonName(TaskIssueReason r) {
+    switch (r) {
+    case TaskIssueReason::First: return "first";
+    case TaskIssueReason::NearGoal: return "near_goal";
+    case TaskIssueReason::DirChange: return "dir_change";
+    case TaskIssueReason::Stall: return "stall";
+    case TaskIssueReason::Resume: return "resume";
+    case TaskIssueReason::Snap: return "snap";
+    case TaskIssueReason::Reset: return "reset";
+    default: return "none";
+    }
+}
+
+// Direction smoothing (0.5.3): see the globals block. Cleared by
+// invalidateTaskIssue, so no direction survives a transition it should not.
+void pushDirSample(float vx, float vy) {
+    g_dirSmoothX[g_dirSmoothHead] = vx;
+    g_dirSmoothY[g_dirSmoothHead] = vy;
+    g_dirSmoothHead = (g_dirSmoothHead + 1) % kDirSmoothFrames;
+    if (g_dirSmoothCount < kDirSmoothFrames) ++g_dirSmoothCount;
+}
+
+void clearDirSamples() {
+    g_dirSmoothHead = 0;
+    g_dirSmoothCount = 0;
+}
+
+// The smoothed travel direction (unit XY) from the averaged samples.
+// Returns false when the average is too small to define a direction (the
+// peer is effectively stopped, or opposing samples cancelled out).
+bool smoothedDir(float* dx, float* dy) {
+    if (g_dirSmoothCount <= 0) return false;
+    float sx = 0, sy = 0;
+    for (int i = 0; i < g_dirSmoothCount; ++i) {
+        sx += g_dirSmoothX[i];
+        sy += g_dirSmoothY[i];
+    }
+    const float len = std::sqrt(sx * sx + sy * sy);
+    if (len < 1e-4f) return false;
+    *dx = sx / len;
+    *dy = sy / len;
+    return true;
+}
+
 // Forget the running go-to task (task continuation, 0.5.2): the next moving
 // tick issues a fresh one instead of "continuing" a task that was cleared
 // (a stop, an attack window, a snap, a vehicle transition) or that belonged
-// to a ped which no longer exists. Called from every such transition.
-void invalidateTaskIssue() {
+// to a ped which no longer exists. Called from every such transition. The
+// reason (0.5.3) is remembered in g_taskPendingReason and becomes the
+// reissue log's reason for the fresh issue that follows; transitions with
+// no more specific reason use the default, Reset.
+void invalidateTaskIssue(TaskIssueReason reason = TaskIssueReason::Reset) {
     g_lastTaskAt = 0;
     g_lastTaskDirValid = false;
     g_taskStallRefAt = 0;
+    g_taskPendingReason = reason;
+    g_lastTaskFar = false;
+    g_taskFarMode = false;  // re-evaluated from the peer's speed on the next task-path tick
+    clearDirSamples();
 }
 
 // RemotePed debug state for the menu's RemotePed row, maintained by the lifecycle,
@@ -2478,7 +2571,7 @@ void applyRemote(double now) {
             // task takes over.
             ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(cur.vel[0], cur.vel[1], cur.vel[2]));
         }
-        invalidateTaskIssue();  // a snap restarts the task state from scratch (0.5.2)
+        invalidateTaskIssue(TaskIssueReason::Snap);  // a snap restarts the task state from scratch (0.5.2); the reissue log calls it "snap" (0.5.3)
         g_remoteStopped = false;
         g_peerSlowSince = 0;  // a snap is a desync, not a stop: the full-stop streak restarts (0.5.1)
         g_fullStop = false;
@@ -2532,7 +2625,7 @@ void applyRemote(double now) {
             }
             g_fullStop = true;
             g_remoteStopped = true;  // the entry above did this stop's one task clear
-            invalidateTaskIssue();  // ... and cleared the go-to task with it: leaving the full stop issues a fresh one (0.5.2)
+            invalidateTaskIssue(TaskIssueReason::Resume);  // ... and cleared the go-to task with it: leaving the full stop issues a fresh one (0.5.2), logged as "resume" (0.5.3)
         }
         if (g_fullStop) {
             smoothHeading(h, g_remote, cur.heading);
@@ -2546,7 +2639,7 @@ void applyRemote(double now) {
             // timer runs down.
             if (!g_remoteStopped) {
                 engine::ped::clearTasks(h, false);
-                invalidateTaskIssue();  // the clear above ended the go-to task too (0.5.2)
+                invalidateTaskIssue(TaskIssueReason::Resume);  // the clear above ended the go-to task too (0.5.2); leaving the stop is a "resume" in the reissue log (0.5.3)
                 // Velocity Assist (0.2.1): entering the stop also zeroes the
                 // ped's velocity once, alongside the one-time task clear
                 // above, so assist momentum cannot keep a stopped peer
@@ -2588,17 +2681,42 @@ void applyRemote(double now) {
     // no longer 0.1.0's: 0.5.2 replaced it with the continuation rule at the
     // issue site below.
     float taskPos[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
-    {
+    // Direction smoothing (0.5.3): this tick's interpolated velocity joins
+    // the ring buffer before anything reads a direction, so the far target
+    // below and the dir_change judgement at the issue site both work from
+    // the same averaged direction.
+    pushDirSample(cur.vel[0], cur.vel[1]);
+    float smoothDirX = 0, smoothDirY = 0;
+    const bool smoothDirOk = smoothedDir(&smoothDirX, &smoothDirY);
+    // Far-target mode (0.5.3, see the constants block): entered when the
+    // peer is moving at kTaskLeadMoveMinMps or faster in a walk/run/sprint
+    // state, exited below kTaskFarExitMps or when the move state leaves
+    // those states - the speed gap is the hysteresis that keeps the target
+    // basis from flapping at the boundary.
+    const bool peerMoveState = cur.moveState == netproto::kMoveWalk ||
+                               cur.moveState == netproto::kMoveRun ||
+                               cur.moveState == netproto::kMoveSprint;
+    if (!g_taskFarMode && peerSpeed >= kTaskLeadMoveMinMps && peerMoveState)
+        g_taskFarMode = true;
+    else if (g_taskFarMode && (peerSpeed < kTaskFarExitMps || !peerMoveState))
+        g_taskFarMode = false;
+    const bool farNow = g_taskFarMode && smoothDirOk;
+    if (farNow) {
+        // The target sits kTaskFarLeadM ahead of the interpolated position
+        // along the smoothed direction: far outside the go-to task's
+        // arrival-deceleration zone, so a running ped never starts its
+        // arrival slowdown at all. Z stays the target's own - the ground
+        // 18 m ahead is the game's business, not this target's.
+        taskPos[0] += smoothDirX * kTaskFarLeadM;
+        taskPos[1] += smoothDirY * kTaskFarLeadM;
+    } else {
         // Lead design (0.2.0, see the constants block): while the peer is moving,
         // the target sits peer-speed x kTaskLeadMoveSec ahead (about 3-5 m at a
         // run, clamped to kTaskLeadMoveMaxM), so the ped runs at full pace
         // towards a point it never reaches instead of arriving, decelerating
         // and falling behind until the next snap. At low speed / stopped, the
         // short 0.1.9 lead (at most kTaskLeadMaxM) applies.
-        const bool peerMoving = peerSpeed >= kTaskLeadMoveMinMps &&
-                                (cur.moveState == netproto::kMoveWalk ||
-                                 cur.moveState == netproto::kMoveRun ||
-                                 cur.moveState == netproto::kMoveSprint);
+        const bool peerMoving = peerSpeed >= kTaskLeadMoveMinMps && peerMoveState;
         const float leadSec = peerMoving ? kTaskLeadMoveSec : kTaskLeadSec;
         const float leadMax = peerMoving ? kTaskLeadMoveMaxM : kTaskLeadMaxM;
         float lx = cur.vel[0] * leadSec;
@@ -2625,22 +2743,31 @@ void applyRemote(double now) {
     // restarted the ped's gait, so the reproduction ran in bursts - move,
     // stop, move, stop. A running task is now CONTINUED while all of these
     // hold:
-    //   - the ped still has kTaskContinueDistM or more to go to the target
-    //     the running task was issued with (the led target sits metres ahead
-    //     of a moving peer, so this is the normal running case);
+    //   - the ped still has the reissue distance or more to go to the target
+    //     the running task was issued with (kTaskContinueDistM normally;
+    //     kTaskFarReissueM in far mode, 0.5.3 - the far target sits 18 m
+    //     ahead of a running peer, so the ped re-issues early at 9 m
+    //     remaining and never nears the arrival zone);
     //   - the peer's direction of travel has not swung by more than 30
-    //     degrees since the issue (directions are the peer's horizontal
-    //     velocity, the issued one recorded below; when either side is too
-    //     slow for a direction to exist, the direction counts as unchanged);
+    //     degrees since the issue (directions are the SMOOTHED direction,
+    //     0.5.3 - the averaged velocity above, with the issued one recorded
+    //     below; when either side is too slow for a direction to exist, the
+    //     direction counts as unchanged);
+    //   - the task's target basis still matches: a task issued with a far
+    //     target is not continued once far mode ends, nor the reverse (the
+    //     target would be wrong by more than ten metres either way);
     //   - the full stop has not engaged - it cannot have: entering it clears
     //     the tasks and invalidates this issue state (as do the snap, the
     //     stop deadzone, an attack window, a vehicle transition and a ped
     //     rebuild), so reaching this code with a live issue state already
     //     means "not stopped since".
-    // A fresh task is therefore issued only when the ped closes to within
-    // kTaskContinueDistM of its target, the direction swings past 30
-    // degrees, the issue state was invalidated, or the task is judged
-    // stalled:
+    // Every issue is logged with its reason (0.5.3, TaskIssueReason), so a
+    // field report can separate the benign far-mode near_goal rhythm (one
+    // re-issue per ~9 m of running) from a dir_change / stall misfiring on
+    // packet jitter. A fresh task is therefore issued only when the ped
+    // closes to within the reissue distance of its target, the smoothed
+    // direction swings past 30 degrees, the far-mode basis flips, the issue
+    // state was invalidated, or the task is judged stalled:
     //   The stall judgement is a HEURISTIC, not a task-status query.
     //   GET_SCRIPT_TASK_STATUS exists in natives.h but takes a task-type
     //   hash whose value nothing in this repository confirms, and an
@@ -2655,8 +2782,10 @@ void applyRemote(double now) {
     const float remainY = g_lastTaskY - myPos[1];
     const float remain = std::sqrt(remainX * remainX + remainY * remainY);
     bool dirChanged = false;
-    if (g_lastTaskDirValid && peerSpeed > 0.05f) {
-        const float dot = (cur.vel[0] * g_lastTaskDirX + cur.vel[1] * g_lastTaskDirY) / peerSpeed;
+    if (g_lastTaskDirValid && smoothDirOk) {
+        // Both directions are unit vectors (the smoothed one by
+        // construction, the issued one recorded as such below).
+        const float dot = smoothDirX * g_lastTaskDirX + smoothDirY * g_lastTaskDirY;
         dirChanged = dot < kTaskDirChangeCos;
     }
     bool taskStalled = false;
@@ -2675,19 +2804,46 @@ void applyRemote(double now) {
             g_taskStallRefAt = now;
         }
     }
-    if (g_lastTaskAt <= 0 || remain < kTaskContinueDistM || dirChanged || taskStalled) {
+    // The reissue distance follows the target basis: in far mode the task
+    // is re-issued early, at kTaskFarReissueM remaining, so the ped is
+    // always chasing a point far outside its arrival zone; otherwise the
+    // 0.5.2 continuation distance applies.
+    const float reissueDist = farNow ? kTaskFarReissueM : kTaskContinueDistM;
+    const bool farMismatch = g_lastTaskAt > 0 && farNow != g_lastTaskFar;
+    TaskIssueReason reason = TaskIssueReason::None;
+    if (g_lastTaskAt <= 0) reason = g_taskPendingReason;  // invalidated (or the very first issue)
+    else if (taskStalled) reason = TaskIssueReason::Stall;
+    else if (dirChanged) reason = TaskIssueReason::DirChange;
+    else if (farMismatch) reason = TaskIssueReason::Reset;  // the target basis flipped under the running task
+    else if (remain < reissueDist) reason = TaskIssueReason::NearGoal;
+    if (reason != TaskIssueReason::None) {
         TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(taskPos[0], taskPos[1], taskPos[2]),
                                          speed, Entity{}, FALSE, 0, 0.f);
+        // One log line per issue (0.5.3): the reason, and how long the
+        // previous task ran before it. A healthy run shows near_goal at a
+        // steady multi-second rhythm and little else.
+        if (g_lastTaskCallAt > 0)
+            util::log("online: task reissue: reason=%s after %lld ms", taskIssueReasonName(reason),
+                      (long long)((now - g_lastTaskCallAt) * 1000.0));
+        else
+            util::log("online: task reissue: reason=%s (no previous issue)", taskIssueReasonName(reason));
+        g_lastTaskCallAt = now;
         g_lastTaskAt = now;
         g_lastTaskX = taskPos[0];
         g_lastTaskY = taskPos[1];
-        if (peerSpeed > 0.05f) {
+        g_lastTaskFar = farNow;
+        if (smoothDirOk) {
+            g_lastTaskDirX = smoothDirX;
+            g_lastTaskDirY = smoothDirY;
+            g_lastTaskDirValid = true;
+        } else if (peerSpeed > 0.05f) {
             g_lastTaskDirX = cur.vel[0] / peerSpeed;
             g_lastTaskDirY = cur.vel[1] / peerSpeed;
             g_lastTaskDirValid = true;
         } else {
             g_lastTaskDirValid = false;  // too slow for a direction: counts as unchanged later
         }
+        g_taskPendingReason = TaskIssueReason::First;  // consumed: an unexplained fresh issue is a first
         g_taskStallRefX = myPos[0];
         g_taskStallRefY = myPos[1];
         g_taskStallRefAt = now;
