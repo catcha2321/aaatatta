@@ -21,7 +21,7 @@ call "%VCVARS%" >nul
 :have_cl
 
 if not exist build mkdir build
-cl /nologo /std:c++17 /EHsc /MT /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\netloop\net_test.cpp src\net.cpp /link ws2_32.lib /OUT:build\net_test.exe
+cl /nologo /std:c++17 /EHsc /MT /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\netloop\net_test.cpp src\net.cpp src\bot.cpp /link ws2_32.lib /OUT:build\net_test.exe
 if errorlevel 1 exit /b 1
 build\net_test.exe
 exit /b %errorlevel%

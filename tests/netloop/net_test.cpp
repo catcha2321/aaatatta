@@ -19,10 +19,16 @@
 //   host still holds the old session: the host must replace the session (new id,
 //   clean baselines, old-session packets dropped, seq-1 SNAPSHOT accepted) and a
 //   retransmitted EVENT must be ACKed but delivered only once.
+//   Loopback Bot (0.5.0): the real bot endpoint (src/bot.cpp) on loopback -
+//   the net layer joins it as an ordinary client; Mirror must answer HELLO
+//   with its WELCOME and stream the fed snapshot back shifted +3 m to the
+//   right of its heading, a Damage EVENT must show up in the bot's log with
+//   its amount, and Patrol must anchor on the fed snapshot and set off
+//   walking ahead of it.
 // Exit code 0 = all checks passed, 1 = a check failed (printed to stdout).
 //
 // Build (from the repository root, in a VS x64 developer prompt):
-//   cl /nologo /std:c++17 /EHsc /MT /I src tests\netloop\net_test.cpp src\net.cpp ws2_32.lib /Fe:build\net_test.exe
+//   cl /nologo /std:c++17 /EHsc /MT /I src tests\netloop\net_test.cpp src\net.cpp src\bot.cpp ws2_32.lib /Fe:build\net_test.exe
 // Run: build\net_test.exe
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -31,11 +37,13 @@
 #include <ws2tcpip.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
 
+#include "bot.h"
 #include "net.h"
 #include "netproto.h"
 
@@ -706,6 +714,111 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         check(!dupDelivered, "retransmitted EVENT is not delivered twice");
+    }
+
+    // ---- Loopback Bot (0.5.0): Mirror ------------------------------------------------
+    // The bot (src/bot.cpp) is a real UDP endpoint on loopback speaking
+    // protocol v4; the net layer joins it as an ordinary client. Mirror must
+    // answer HELLO with a WELCOME naming itself and issuing a session, then
+    // stream the fed snapshot back shifted +3 m to the right of its heading
+    // (heading 0 faces +Y, so the right-hand side is +X) - the position and
+    // the vehicle block alike. A Damage EVENT must be logged by the bot with
+    // its amount (that log line is the test's proof the damage crossed over).
+    {
+        constexpr uint16_t kBotPort = 27498;
+        net::stop();
+        check(bot::start(bot::Mode::Mirror, kBotPort, &err), "loopback bot starts (Mirror)");
+        check(net::startClient("127.0.0.1", kBotPort, &err), "net layer joins the bot");
+        net::sendHello("BotTester", 0x1122334455667788ull);
+        check(waitInbox(netproto::Type::Welcome, 3000, &in), "bot answers HELLO with WELCOME");
+        netproto::getName(in.welcome.name, nm, sizeof nm);
+        check(std::string(nm) == "Mirror Bot" && in.sessionId != 0 &&
+                  in.welcome.pedModelKey == 0x1122334455667788ull,
+              "bot WELCOME: name, issued session, echoed model key");
+
+        netproto::Snapshot feed{};
+        feed.pedModelKey = 0x1122334455667788ull;
+        feed.pos[0] = 100.f; feed.pos[1] = 200.f; feed.pos[2] = 10.f;
+        feed.heading = 0.f;  // facing +Y: the right-hand side is +X
+        net::sendSnapshot(feed);
+        bool mirrorOk = false;
+        const auto deadlineM = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineM && !mirrorOk) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && gotSeq >= 1 &&
+                got.pedModelKey == 0x1122334455667788ull &&
+                std::fabs(got.pos[0] - 103.f) < 0.01f && std::fabs(got.pos[1] - 200.f) < 0.01f &&
+                std::fabs(got.pos[2] - 10.f) < 0.01f)
+                mirrorOk = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(mirrorOk, "Mirror bot streams the fed snapshot back at +3 m to the right");
+
+        feed.flags = netproto::kFlagInVehicle;
+        feed.vehModelKey = 777;
+        feed.vehPos[0] = 100.f; feed.vehPos[1] = 200.f; feed.vehPos[2] = 10.f;
+        net::sendSnapshot(feed);
+        bool mirrorVehOk = false;
+        const auto deadlineV = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineV && !mirrorVehOk) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && got.vehModelKey == 777 &&
+                std::fabs(got.vehPos[0] - 103.f) < 0.01f && std::fabs(got.vehPos[1] - 200.f) < 0.01f &&
+                std::fabs(got.pos[0] - 103.f) < 0.01f)
+                mirrorVehOk = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(mirrorVehOk, "Mirror bot offsets the vehicle block by the same +3 m");
+
+        net::sendEvent(netproto::EventKind::Damage, 37, 0);
+        bool dmgLogged = false;
+        const auto deadlineD = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineD && !dmgLogged) {
+            std::string line;
+            while (bot::pollLog(&line))
+                if (line.find("damage amount 37") != std::string::npos) dmgLogged = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(dmgLogged, "bot logs the Damage EVENT with its amount");
+        net::stop();
+        bot::stop();
+        check(!bot::running(), "loopback bot stops");
+    }
+
+    // ---- Loopback Bot (0.5.0): Patrol ---------------------------------------------------
+    // Anchored on the first fed snapshot (origin, heading 0 = facing +Y), the
+    // patrol dummy must set off walking towards +Y at the walk speed, with
+    // the fed model key.
+    {
+        constexpr uint16_t kBotPort2 = 27497;
+        check(bot::start(bot::Mode::Patrol, kBotPort2, &err), "loopback bot starts (Patrol)");
+        check(net::startClient("127.0.0.1", kBotPort2, &err), "net layer joins the patrol bot");
+        net::sendHello("BotTester", 4242);
+        check(waitInbox(netproto::Type::Welcome, 3000, &in), "patrol bot answers HELLO with WELCOME");
+        netproto::getName(in.welcome.name, nm, sizeof nm);
+        check(std::string(nm) == "Patrol Bot", "patrol bot WELCOME name");
+
+        netproto::Snapshot feed{};
+        feed.pedModelKey = 4242;
+        feed.pos[0] = 0.f; feed.pos[1] = 0.f; feed.pos[2] = 10.f;
+        feed.heading = 0.f;
+        net::sendSnapshot(feed);
+        bool walkOk = false;
+        const auto deadlineP = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+        while (std::chrono::steady_clock::now() < deadlineP && !walkOk) {
+            netproto::Snapshot got{};
+            uint32_t gotSeq = 0;
+            if (net::latestSnapshot(&got, &gotSeq) && got.pedModelKey == 4242 &&
+                got.moveState == netproto::kMoveWalk && got.pos[1] > 0.4f &&
+                std::fabs(got.pos[0]) < 0.01f)
+                walkOk = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(walkOk, "Patrol bot walks ahead from the anchor (walk state, +Y)");
+        net::stop();
+        bot::stop();
     }
 
     net::stop();

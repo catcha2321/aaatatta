@@ -15,7 +15,11 @@
 // see the damage-setup and hitbox sections below. Vehicle damage/explosion sync
 // and the host-authoritative nearby-traffic sync were added in 0.4.0 - see the
 // vehicle damage and traffic sections below; ambient *peds* stay unsynced.)
+// (A loopback test bot for one-PC checks was added in 0.5.0 - see bot.h and
+// the "Test:" menu entries below. It changes nothing about real sessions: the
+// game joins it through the ordinary client path.)
 #include "kerosene.h"
+#include "bot.h"
 #include "net.h"
 
 #include <algorithm>
@@ -98,6 +102,7 @@ constexpr double kRideEnterTimeoutSec = 10.0;  // passenger sync: a redirected T
 constexpr double kRideEnterLostSec = 0.75;     // passenger sync: the game reporting "not entering" for this long cancels a redirected enter (the player walked away)
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
 constexpr double kSnapshotHz = 20.0;        // outgoing snapshot rate
+constexpr uint16_t kBotPortDefault = 27451;  // loopback test bot (0.5.0): the bot endpoint's UDP port on 127.0.0.1 (startBot moves it by one if it would collide with the configured host port)
 constexpr double kWarnAfterSec = 5.0;       // no packet for this long: warn
 constexpr double kTimeoutSec = 10.0;        // no packet for this long: auto disconnect
 constexpr double kHelloRetrySec = 0.5;      // client HELLO retransmit spacing (10 tries)
@@ -1145,7 +1150,27 @@ void resetSessionState() {
     g_lastTrafficSeq = 0;
 }
 
+// ---- loopback test bot (0.5.0) -------------------------------------------------------------
+// The bot (bot.cpp) is a protocol-only UDP endpoint on 127.0.0.1; starting one
+// is: start the endpoint, then join it through the ordinary client path, so a
+// bot session is indistinguishable from a real one everywhere below the menu.
+// Its log lines are drained here, on the game thread (the bot thread never
+// logs itself).
+void drainBotLogs() {
+    std::string line;
+    while (bot::pollLog(&line)) util::log("%s", line.c_str());
+}
+
+void startBot(bot::Mode mode);  // defined below (it calls startJoin)
+
 void disconnect(bool notifyPeer, const char* why) {
+    // A running test bot belongs to the session being ended, whatever state
+    // the session itself is in: stop it first (its last log lines are drained
+    // right after), so no orphan endpoint survives a Disconnect - and picking
+    // a bot menu entry while one is already running restarts it below with a
+    // fresh session.
+    bot::stop();
+    drainBotLogs();
     if (g_state == State::Off) return;
     if (notifyPeer && net::running()) {
         net::sendEvent(netproto::EventKind::Bye, 0, 0);
@@ -1192,6 +1217,36 @@ void startJoin(const std::string& ip, int port) {
     g_helloTries = 0;
     g_lastHelloAt = 0;
     util::notify("Online: joining %s:%d ...", ip.c_str(), port);
+}
+
+void startBot(bot::Mode mode) {
+    if (!g_cfgLoaded) loadCfg();
+    uint16_t port = kBotPortDefault;
+    if (port == uint16_t(g_cfg.hostPort)) port = uint16_t(kBotPortDefault + 1);
+    // Join first, bot second: startJoin disconnects whatever is running
+    // (including a previous bot - so re-picking a bot menu entry restarts it
+    // with a fresh session), and the client's HELLO retransmits (0.5 s apart,
+    // ~7 s of patience) easily cover the moment the endpoint appears below.
+    // startJoin also remembers the target as the Join IP default (online.ini);
+    // the bot's loopback address is not the player's real default, so put
+    // theirs back afterwards.
+    const std::string keepIp = g_cfg.joinIp;
+    const int keepPort = g_cfg.joinPort;
+    startJoin("127.0.0.1", int(port));
+    if (g_state != State::Connecting) return;  // the join itself failed (already reported)
+    g_cfg.joinIp = keepIp;
+    g_cfg.joinPort = keepPort;
+    saveCfg();
+    std::string err;
+    if (!bot::start(mode, port, &err)) {
+        util::notify("Online: could not start the test bot (%s)", err.c_str());
+        disconnect(false, nullptr);
+        return;
+    }
+    util::log("online: loopback test bot started (%s) on 127.0.0.1:%u",
+              mode == bot::Mode::Mirror ? "Mirror Bot" : "Patrol Bot", unsigned(port));
+    util::notify("Online: test bot started - joining it on 127.0.0.1:%u", unsigned(port));
+    drainBotLogs();
 }
 
 void onConnected(const std::string& peerName) {
@@ -2669,6 +2724,12 @@ int buildMenu() {
                 startJoin(ip, port);
             });
         })
+        .action("Test: Mirror Bot", "One-PC test (loopback bot, connects over 127.0.0.1): a dummy player appears beside you and mirrors everything you do - walk, run, drive - 3 m to your right. It talks the real UDP/protocol path, so movement, PvP (Hitbox Proxy) and vehicle sync can be checked alone, with no second PC. Its model is your own (a protagonist model, like a real peer). Disconnect stops the bot.", [] {
+            startBot(bot::Mode::Mirror);
+        })
+        .action("Test: Patrol Bot", "One-PC test (loopback bot, connects over 127.0.0.1): a dummy player walks to a point 10 m ahead of where you stand, sprints back and stops for 2 s, repeating, so you can stand still and watch its walking/running animation and test aiming, shooting and the one-shot fix at it (Hitbox Proxy). Disconnect stops the bot.", [] {
+            startBot(bot::Mode::Patrol);
+        })
         .action("Disconnect", "Leave the session and remove the other player's character from your game.", [] {
             disconnect(true, "disconnected");
         })
@@ -2770,6 +2831,7 @@ int buildMenu() {
 
 void tick(double now) {
     if (!g_cfgLoaded) loadCfg();
+    drainBotLogs();  // loopback bot (0.5.0): its lines reach ViceHook.log even between sessions
     if (g_state == State::Off) return;
 
     // Client: retransmit HELLO until the host answers (WELCOME flips us to Connected).
