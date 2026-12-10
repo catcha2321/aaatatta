@@ -82,6 +82,8 @@ constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed nev
 constexpr float kVelAssistGain = 1.5f;       // 0.2.1: correction velocity per metre of horizontal error (1/s)
 constexpr float kVelAssistMaxCorrMps = 3.0f; // 0.2.1: cap on the correction part of the assisted velocity
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
+constexpr int kVehEngineApplyThreshold = 50;  // vehicle damage sync (0.4.0): a reproduced vehicle's engine health is re-applied only when the received value drifts from the applied one by more than this - never overwritten per frame
+constexpr float kTyreBurstStrength = 1000.f;  // vehicle damage sync (0.4.0): the strength argument of SET_VEHICLE_TYRE_BURST. The SDK declares the parameter but documents no scale for it; 1000 is the full-burst value this passes (a field check is still owed - if a burst does not take in game, this argument is the first suspect)
 constexpr double kRideEnterTimeoutSec = 10.0;  // passenger sync: a redirected TASK_ENTER_VEHICLE gets this long (its own timeout) before the direct-placement fallback
 constexpr double kRideEnterLostSec = 0.75;     // passenger sync: the game reporting "not entering" for this long cancels a redirected enter (the player walked away)
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
@@ -206,6 +208,25 @@ Vehicle g_remoteVeh;
 uint64_t g_remoteVehModel = 0;
 bool g_remoteVehSpawnBusy = false;
 bool g_remoteInVeh = false;
+// Vehicle damage state (0.4.0): what has already been applied to one vehicle on
+// the receiving side, so a received damage state writes only its differences
+// (see applyVehicleState). The entity halves identify the vehicle the applied
+// state belongs to; a different vehicle resets the tracker on first use.
+struct VehStateApplied {
+    uint64_t entA = 0, entB = 0;
+    uint8_t tyre = 0, window = 0;
+    int engine = 0;
+    bool engineValid = false;
+    void reset() { entA = entB = 0; tyre = window = 0; engine = 0; engineValid = false; }
+};
+VehStateApplied g_remoteVehState;  // applied to g_remoteVeh
+VehStateApplied g_myVehState;      // applied to my own vehicle while the peer rides in it
+bool g_remoteVehExploded = false;  // a VehicleExploded EVENT was already applied to the current g_remoteVeh
+bool g_myVehExploded = false;      // ... or to my vehicle for the current ride
+// Explosion watch (sender side, 0.4.0): the last vehicle *I* drove (never the
+// peer's reproduction) and whether its death was already reported to the peer.
+Vehicle g_myLastVehicle;
+bool g_myVehExplodeSent = false;
 // Hitbox proxy (0.3.0): an invisible citizen-model ped attached to g_remote,
 // carrying the damage the visual's own model will not take (protagonist models
 // cannot be targeted - the 0.1.7-0.2.0 field tests). Exists only while the peer
@@ -696,6 +717,10 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_lastGroupDriftStuck = false;
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
+    g_remoteVehState.reset();
+    g_myVehState.reset();
+    g_remoteVehExploded = false;
+    g_myVehExploded = false;
     g_remoteRidingMine = false;
     g_remoteRideSeat = -2;
     g_localEnterRedirect = false;
@@ -953,6 +978,7 @@ void spawnRemoteVehicle(const netproto::Snapshot& s) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
         g_remoteVeh = v;
         g_remoteVehModel = key;
+        g_remoteVehExploded = false;  // a fresh reproduction can explode again (0.4.0)
         // Put the driver straight into the driver's seat (warp style, as in coop's fallback).
         if (game::exists(g_remote)) engine::ped::putInVehicle(toHandle(g_remote), toHandle(v), -1);
         util::log("online: remote vehicle spawned (model 0x%016llX)", (unsigned long long)key);
@@ -968,6 +994,8 @@ void dropRemoteVehicle() {
     g_remoteVeh = Vehicle{};
     g_remoteVehModel = 0;
     g_remoteInVeh = false;
+    g_remoteVehState.reset();
+    g_remoteVehExploded = false;
     g_localEnterRedirect = false;
     g_localEnterSeat = -2;
     if (game::exists(v)) {
@@ -1050,6 +1078,15 @@ void resetSessionState() {
     g_weatherSynced = false;
     g_weatherApplied = 0;
     g_warned = false;
+    // Vehicle damage sync (0.4.0): the explosion watch starts over, and the
+    // applied-state trackers forget the old session's vehicles (the entity
+    // check in applyVehicleState would catch a mismatch anyway).
+    g_myLastVehicle = Vehicle{};
+    g_myVehExplodeSent = false;
+    g_remoteVehState.reset();
+    g_myVehState.reset();
+    g_remoteVehExploded = false;
+    g_myVehExploded = false;
 }
 
 void disconnect(bool notifyPeer, const char* why) {
@@ -1132,6 +1169,116 @@ uint32_t currentWeatherHash() {
     return h;
 }
 
+// ---- vehicle damage state (0.4.0) -------------------------------------------------------------
+// Scan a vehicle's damage into the wire encoding: burst tyres and broken
+// windows as bit masks over indices 0..7, plus the engine health. Every query
+// is a real native of this build (IS_VEHICLE_TYRE_BURST / IS_VEHICLE_WINDOW_INTACT
+// / GET_VEHICLE_ENGINE_HEALTH - re-checked against natives.h for this change).
+// Door damage is deliberately not part of this: the SDK has SET_VEHICLE_DOOR_BROKEN
+// but no query that reads a door's damaged state back, so there is nothing
+// truthful to send.
+void scanVehicleDamage(Entity ve, uint8_t* tyreMask, uint8_t* windowMask, int* engineHealth) {
+    uint8_t tm = 0, wm = 0;
+    for (int w = 0; w < 8; ++w) {
+        if (VEHICLE::IS_VEHICLE_TYRE_BURST(ve, w, FALSE)) tm |= uint8_t(1u << w);
+        if (!VEHICLE::IS_VEHICLE_WINDOW_INTACT(ve, w)) wm |= uint8_t(1u << w);
+    }
+    *tyreMask = tm;
+    *windowMask = wm;
+    const float eh = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(ve);
+    *engineHealth = int(std::max(-32768.f, std::min(32767.f, eh)));
+}
+
+// Apply a received damage state to the vehicle that represents the sender's
+// vehicle in *this* game (their reproduced vehicle, my own vehicle while the
+// peer rides in it, or a traffic replica). Only differences against the
+// applied state are written, and the engine health only when it drifted past
+// kVehEngineApplyThreshold - nothing here runs per frame on an unchanged car.
+// The smoke / fire stages are not set directly: they follow the engine health
+// the game itself computes from, so matching the health reproduces them.
+void applyVehicleState(Vehicle v, uint8_t tyreMask, uint8_t windowMask, int engineHealth,
+                       VehStateApplied* st) {
+    if (!game::exists(v)) return;
+    if (st->entA != v.a || st->entB != v.b) {
+        const uint64_t a = v.a, b = v.b;
+        st->reset();
+        st->entA = a;
+        st->entB = b;
+    }
+    // A full repair on the sender's side (windows were broken here, both masks
+    // are clear now) can only be mirrored whole: SET_VEHICLE_FIXED restores
+    // tyres, windows and health at once. A single window cannot be restored on
+    // its own - no native in this build does that - so partial window repairs
+    // simply stay broken here until the vehicle is rebuilt.
+    if (st->window != 0 && windowMask == 0 && tyreMask == 0) {
+        VEHICLE::SET_VEHICLE_FIXED(v);
+        st->tyre = 0;
+        st->window = 0;
+        st->engineValid = false;  // the fix reset the health too: re-apply below
+    }
+    for (int w = 0; w < 8; ++w) {
+        const uint8_t bit = uint8_t(1u << w);
+        const bool want = (tyreMask & bit) != 0;
+        const bool have = (st->tyre & bit) != 0;
+        if (want && !have)
+            VEHICLE::SET_VEHICLE_TYRE_BURST(v, w, TRUE, kTyreBurstStrength);
+        else if (!want && have)
+            VEHICLE::SET_VEHICLE_TYRE_FIXED(v, w);
+        if (want) st->tyre |= bit; else st->tyre &= uint8_t(~bit);
+    }
+    for (int w = 0; w < 8; ++w) {
+        const uint8_t bit = uint8_t(1u << w);
+        if ((windowMask & bit) && !(st->window & bit)) {
+            VEHICLE::REMOVE_VEHICLE_WINDOW(v, w);
+            st->window |= bit;
+        }
+    }
+    if (!st->engineValid || std::abs(engineHealth - st->engine) > kVehEngineApplyThreshold) {
+        VEHICLE::SET_VEHICLE_ENGINE_HEALTH(v, float(engineHealth));
+        st->engine = engineHealth;
+        st->engineValid = true;
+    }
+}
+
+void applySnapshotVehicleState(Vehicle v, const netproto::Snapshot& s, VehStateApplied* st) {
+    if (!(s.vehStateFlags & netproto::kVehStateValid)) return;
+    applyVehicleState(v, s.vehTyreMask, s.vehWindowMask, int(s.vehEngineHealth), st);
+}
+
+// ---- explosion sync (0.4.0) -------------------------------------------------------------------
+// Watch the last vehicle *I* drove (never the peer's reproduction: its death is
+// the peer's own business and arrives through their watch). When it dies, tell
+// the peer once - reliably, via EVENT - so the entity representing that vehicle
+// on their side explodes too. The vehicle is remembered past getting out: a car
+// I parked and walked away from can still be blown up, and while I am out of it
+// my snapshots carry no vehicle block at all, so the EVENT is the only channel
+// that can carry the news.
+void watchLocalVehicleExplosion() {
+    Ped me = game::me();
+    if (game::exists(me)) {
+        const engine::Handle mh = toHandle(me);
+        if (engine::ped::inAnyVehicle(mh)) {
+            const Vehicle v = toEntity(engine::ped::vehicleUsing(mh));
+            // The peer's reproduced vehicle is excluded: I may be riding in it
+            // as a passenger, but it is their car, not mine.
+            if (game::exists(v) && !(game::exists(g_remoteVeh) && v == g_remoteVeh) &&
+                v != g_myLastVehicle) {
+                g_myLastVehicle = v;
+                g_myVehExplodeSent = false;
+            }
+        }
+    }
+    if (!game::exists(g_myLastVehicle)) {
+        g_myLastVehicle = Vehicle{};
+        return;
+    }
+    if (!g_myVehExplodeSent && ENTITY::IS_ENTITY_DEAD(g_myLastVehicle)) {
+        g_myVehExplodeSent = true;
+        net::sendEvent(netproto::EventKind::VehicleExploded, 0, 0);
+        util::log("online: my vehicle died; told the peer to explode their copy of it");
+    }
+}
+
 // ---- sending: build a snapshot of the local player -------------------------------------------
 void buildAndSendSnapshot() {
     Ped me = game::me();
@@ -1210,6 +1357,13 @@ void buildAndSendSnapshot() {
         const Vector3 vr = ENTITY::GET_ENTITY_ROTATION(ve, 2);
         s.vehRot[0] = vr.x; s.vehRot[1] = vr.y; s.vehRot[2] = vr.z;
         s.vehSpeed = engine::entity::speed(v);
+        // Vehicle damage state (protocol v4): burst tyres / broken windows as
+        // bit masks plus the engine health, so the peer's reproduction of this
+        // vehicle shows the same damage (see the vehicle damage section).
+        int vehEngine = 0;
+        scanVehicleDamage(ve, &s.vehTyreMask, &s.vehWindowMask, &vehEngine);
+        s.vehEngineHealth = int16_t(vehEngine);
+        s.vehStateFlags = netproto::kVehStateValid;
     } else {
         g_prevVehPosAt = 0;
     }
@@ -1491,8 +1645,10 @@ void applyRemote(double now) {
                 } else {
                     engine::ped::clearTasks(h, true);
                     if (engine::ped::putInVehicle(h, myVeh, seat)) {
-                        if (!g_remoteRidingMine || g_remoteRideSeat != seat)
+                        if (!g_remoteRidingMine || g_remoteRideSeat != seat) {
                             util::log("online: passenger sync: seated the remote player in my vehicle, seat %d", seat);
+                            g_myVehExploded = false;  // a new ride: this vehicle can explode again (0.4.0)
+                        }
                         g_remoteRidingMine = true;
                         g_remoteRideSeat = seat;
                         seated = true;
@@ -1505,6 +1661,17 @@ void applyRemote(double now) {
             }
         }
         if (seated) {
+            // Vehicle damage sync (0.4.0): the peer's snapshot carries the
+            // damage state of *their* copy of this vehicle. My vehicle is the
+            // entity that represents that car in this game, so the state is
+            // applied to it (with its own applied-state tracker).
+            Ped me2 = game::me();
+            if (game::exists(me2)) {
+                const engine::Handle mh2 = toHandle(me2);
+                const engine::Handle mv = engine::ped::vehicleUsing(mh2);
+                if (mv.valid() && engine::ped::inAnyVehicle(mh2))
+                    applySnapshotVehicleState(toEntity(mv), cur, &g_myVehState);
+            }
             g_syncState = SyncState::Riding;
             g_dbgErrM = 0;
             return;
@@ -1580,6 +1747,10 @@ void applyRemote(double now) {
                                         target.vehVel[2] + (target.vehPos[2] - vp.z) * 4.f);
                 ENTITY::SET_ENTITY_VELOCITY(toEntity(vh), vel);
             }
+            // Vehicle damage state (0.4.0): burst tyres, broken windows and the
+            // engine health (hence the smoke/fire stages) of the peer's car,
+            // applied to this reproduction as differences only.
+            applySnapshotVehicleState(g_remoteVeh, cur, &g_remoteVehState);
             return;
         }
         // Vehicle not ready yet (spawning): fall through and place the ped on foot.
@@ -1949,6 +2120,37 @@ void handleEvent(const net::Inbox& in) {
         util::log("online: took %d damage from the remote player (hp %d -> %d)", dmg, hp, next);
         break;
     }
+    case EventKind::VehicleExploded: {
+        // Vehicle explosion sync (0.4.0): the vehicle the peer was driving died
+        // in their game. Explode the entity that represents that vehicle here:
+        // their reproduced vehicle, or - when they were riding in *my* car and
+        // it was their copy of it that blew up - my own vehicle. Once per
+        // reproduced vehicle / ride (the flags reset on respawn / a new ride):
+        // the sender's watch fires once per vehicle already, but a fresh copy
+        // must be able to explode again.
+        // EXPLODE_VEHICLE's argument pattern follows the SDK declaration
+        // (vehicle, audible, invisible, culprit entity) - no usage example of
+        // it exists anywhere in this repository to copy from.
+        if (game::exists(g_remoteVeh)) {
+            if (!g_remoteVehExploded) {
+                g_remoteVehExploded = true;
+                VEHICLE::EXPLODE_VEHICLE(g_remoteVeh, TRUE, FALSE, Entity{});
+                util::log("online: vehicle explosion sync: exploded the reproduced vehicle");
+            }
+        } else if (g_remoteRidingMine && !g_myVehExploded) {
+            Ped me = game::me();
+            if (game::exists(me)) {
+                const engine::Handle mh = toHandle(me);
+                const engine::Handle mv = engine::ped::vehicleUsing(mh);
+                if (mv.valid() && engine::ped::inAnyVehicle(mh)) {
+                    g_myVehExploded = true;
+                    VEHICLE::EXPLODE_VEHICLE(toEntity(mv), TRUE, FALSE, Entity{});
+                    util::log("online: vehicle explosion sync: the peer's copy of my vehicle blew up; exploded my vehicle");
+                }
+            }
+        }
+        break;
+    }
     case EventKind::Bye:
         disconnect(false, "the other player left");
         break;
@@ -2242,6 +2444,9 @@ void tick(double now) {
         // vehicle with the ordinary control (redirects the enter to a free
         // passenger seat). Runs every tick, before the snapshot build below.
         updateLocalRideState(now);
+        // Explosion sync (0.4.0): watch the last vehicle I drove for its death,
+        // so the peer's copy of it can be exploded via EVENT.
+        watchLocalVehicleExplosion();
         // Outgoing snapshots at 20 Hz and a ping every second.
         if (now - g_lastSnapSentAt >= 1.0 / kSnapshotHz) {
             buildAndSendSnapshot();

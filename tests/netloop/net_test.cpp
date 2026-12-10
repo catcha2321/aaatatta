@@ -8,6 +8,9 @@
 //   EVENT -> ACK (and no retransmit after the ACK),
 //   the protocol v3 fields (weather hash, combat flags, Damage EVENT),
 //   the riding flag + seat (0.2.0, still wire v3),
+//   the protocol v4 fields (0.4.0: vehicle damage state in the SNAPSHOT,
+//   VehicleExploded EVENT, and the TRAFFIC list: multiple vehicles, slots
+//   added and removed between lists),
 //   PING -> PONG echo,
 //   reconnect (0.2.1): R1 - explicit disconnect and rejoin with restarted sequence
 //   counters (no retransmit of the old session's queued EVENT may leak, the new
@@ -218,6 +221,13 @@ int main() {
         s.clockSecOfDay = 45296;  // 12:34:56 - protocol v2 clock field must round-trip
         s.weatherHash = 0xDEADBEEFu;  // protocol v3 weather field must round-trip
         s.combatFlags = netproto::kCombatMelee | netproto::kCombatShooting;  // protocol v3
+        // Protocol v4 vehicle damage state: two burst tyres, two broken windows,
+        // a nearly-dead engine (negative health included - the game range goes
+        // below zero when a vehicle burns).
+        s.vehTyreMask = 0xA5;
+        s.vehWindowMask = 0x3C;
+        s.vehEngineHealth = -1234;
+        s.vehStateFlags = netproto::kVehStateValid;
         net::sendSnapshot(s);
         n = host.recv(buf, sizeof buf, 3000, &from);
         if (n != int(sizeof(netproto::Snapshot))) { seqOk = false; break; }
@@ -228,9 +238,12 @@ int main() {
         if (got.clockSecOfDay != 45296 || !(got.flags & netproto::kFlagClockValid)) seqOk = false;
         if (got.weatherHash != 0xDEADBEEFu || !(got.flags & netproto::kFlagWeatherValid)) seqOk = false;
         if (got.combatFlags != (netproto::kCombatMelee | netproto::kCombatShooting)) seqOk = false;
+        if (got.vehTyreMask != 0xA5 || got.vehWindowMask != 0x3C || got.vehEngineHealth != -1234 ||
+            !(got.vehStateFlags & netproto::kVehStateValid))
+            seqOk = false;
         lastSeq = got.h.seq;
     }
-    check(seqOk, "SNAPSHOTs arrive with strictly increasing seq and intact payload");
+    check(seqOk, "SNAPSHOTs arrive with strictly increasing seq and intact payload (incl. v4 vehicle damage state)");
 
     // ---- SNAPSHOT host -> client -----------------------------------------------------------
     {
@@ -238,10 +251,14 @@ int main() {
         netproto::initHeader(s.h, netproto::Type::Snapshot, 7, kSession);
         s.pedModelKey = 4242;
         s.pos[0] = -5.f; s.pos[1] = 6.f; s.pos[2] = 7.f;
-        s.flags = netproto::kFlagClockValid | netproto::kFlagWeatherValid;
+        s.flags = netproto::kFlagClockValid | netproto::kFlagWeatherValid | netproto::kFlagInVehicle;
         s.clockSecOfDay = 86399;  // 23:59:59 - edge of the seconds-of-day range
         s.weatherHash = 0x12345678u;
         s.combatFlags = netproto::kCombatMelee;
+        s.vehTyreMask = 0x11;    // protocol v4 vehicle damage state, host -> client
+        s.vehWindowMask = 0x82;
+        s.vehEngineHealth = 250;
+        s.vehStateFlags = netproto::kVehStateValid;
         host.send(&s, sizeof s);
         bool ok = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
@@ -260,6 +277,9 @@ int main() {
         check(clk.weatherHash == 0x12345678u && (clk.flags & netproto::kFlagWeatherValid) &&
                   clk.combatFlags == netproto::kCombatMelee,
               "SNAPSHOT weather hash + combat flags (protocol v3) survive the round trip");
+        check(clk.vehTyreMask == 0x11 && clk.vehWindowMask == 0x82 && clk.vehEngineHealth == 250 &&
+                  (clk.vehStateFlags & netproto::kVehStateValid),
+              "SNAPSHOT vehicle damage state (protocol v4) survives the round trip");
         // A stale (older seq) snapshot must not overwrite it.
         netproto::Snapshot stale{};
         netproto::initHeader(stale.h, netproto::Type::Snapshot, 3, kSession);
@@ -364,6 +384,117 @@ int main() {
             ackOk = ack.h.seq == 56;
         }
         check(ackOk, "client ACKs the Damage EVENT with its seq");
+    }
+
+    // ---- EVENT host -> client: VehicleExploded (protocol v4, vehicle explosion sync) --------
+    {
+        netproto::Event ex{};
+        netproto::initHeader(ex.h, netproto::Type::Event, 57, kSession);
+        ex.kind = uint32_t(netproto::EventKind::VehicleExploded);
+        host.send(&ex, sizeof ex);
+        check(waitInbox(netproto::Type::Event, 3000, &in) &&
+                  in.event.kind == uint32_t(netproto::EventKind::VehicleExploded),
+              "client delivers the host VehicleExploded EVENT");
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool ackOk = false;
+        if (n == int(sizeof(netproto::Ack))) {
+            netproto::Ack ack{};
+            std::memcpy(&ack, buf, sizeof ack);
+            ackOk = ack.h.seq == 57;
+        }
+        check(ackOk, "client ACKs the VehicleExploded EVENT with its seq");
+    }
+
+    // ---- TRAFFIC client -> host (protocol v4, nearby traffic list) ----------------------------
+    {
+        netproto::Traffic t{};
+        t.count = 3;
+        t.vehicles[0].slot = 0;
+        t.vehicles[0].modelKey = 0x1111222233334444ull;
+        t.vehicles[0].pos[0] = 10.f; t.vehicles[0].pos[1] = 20.f; t.vehicles[0].pos[2] = 30.f;
+        t.vehicles[0].vel[0] = 5.f;
+        t.vehicles[0].heading = 1.5f;
+        t.vehicles[0].engineHealth = 900;
+        t.vehicles[0].tyreMask = 0x04;
+        t.vehicles[1].slot = 1;
+        t.vehicles[1].modelKey = 0x5555666677778888ull;
+        t.vehicles[1].pos[0] = -40.f; t.vehicles[1].pos[1] = 3.f; t.vehicles[1].pos[2] = 12.f;
+        t.vehicles[1].engineHealth = -200;
+        t.vehicles[1].windowMask = 0x21;
+        t.vehicles[2].slot = 7;
+        t.vehicles[2].modelKey = 999;
+        t.vehicles[2].pos[0] = 1.f; t.vehicles[2].pos[1] = 2.f; t.vehicles[2].pos[2] = 3.f;
+        net::sendTraffic(t);
+        n = host.recv(buf, sizeof buf, 3000, &from);
+        bool ok = false;
+        if (n == int(sizeof(netproto::Traffic))) {
+            netproto::Traffic got{};
+            std::memcpy(&got, buf, sizeof got);
+            ok = got.h.type == uint16_t(netproto::Type::Traffic) && got.h.seq == 1 && got.count == 3 &&
+                 got.vehicles[0].slot == 0 && got.vehicles[0].modelKey == 0x1111222233334444ull &&
+                 got.vehicles[0].pos[1] == 20.f && got.vehicles[0].vel[0] == 5.f &&
+                 got.vehicles[0].heading == 1.5f && got.vehicles[0].engineHealth == 900 &&
+                 got.vehicles[0].tyreMask == 0x04 &&
+                 got.vehicles[1].slot == 1 && got.vehicles[1].engineHealth == -200 &&
+                 got.vehicles[1].windowMask == 0x21 &&
+                 got.vehicles[2].slot == 7 && got.vehicles[2].modelKey == 999;
+        }
+        check(ok, "TRAFFIC list (3 vehicles, slots/models/state) survives client -> host");
+    }
+
+    // ---- TRAFFIC host -> client: latest-only buffer, slots added / removed -------------------
+    {
+        auto sendList = [&](uint32_t seq, int count, const int* slots) {
+            netproto::Traffic t{};
+            netproto::initHeader(t.h, netproto::Type::Traffic, seq, kSession);
+            t.count = uint8_t(count);
+            for (int i = 0; i < count; ++i) {
+                t.vehicles[i].slot = uint8_t(slots[i]);
+                t.vehicles[i].modelKey = 1000 + slots[i];
+                t.vehicles[i].pos[0] = 50.f + slots[i];
+                t.vehicles[i].pos[1] = 60.f;
+                t.vehicles[i].pos[2] = 5.f;
+                t.vehicles[i].engineHealth = 800;
+            }
+            host.send(&t, sizeof t);
+        };
+        const int slotsA[3] = {0, 1, 2};
+        sendList(1, 3, slotsA);
+        bool okA = false;
+        const auto deadlineA = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineA && !okA) {
+            netproto::Traffic got{};
+            uint32_t gotSeq = 0;
+            if (net::latestTraffic(&got, &gotSeq) && gotSeq == 1 && got.count == 3 &&
+                got.vehicles[2].slot == 2 && got.vehicles[2].modelKey == 1002)
+                okA = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(okA, "client stores the host TRAFFIC list (3 slots)");
+
+        // The next list drops slot 1 and adds slot 5: the buffer must reflect
+        // exactly the newest list (full-state semantics).
+        const int slotsB[3] = {0, 2, 5};
+        sendList(2, 3, slotsB);
+        bool okB = false;
+        const auto deadlineB = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadlineB && !okB) {
+            netproto::Traffic got{};
+            uint32_t gotSeq = 0;
+            if (net::latestTraffic(&got, &gotSeq) && gotSeq == 2 && got.count == 3 &&
+                got.vehicles[0].slot == 0 && got.vehicles[1].slot == 2 &&
+                got.vehicles[2].slot == 5 && got.vehicles[2].modelKey == 1005)
+                okB = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(okB, "newest TRAFFIC list replaces the old one (slot 1 removed, slot 5 added)");
+
+        // A stale (older seq) list must not overwrite the newest one.
+        sendList(1, 3, slotsA);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        netproto::Traffic got{};
+        uint32_t gotSeq = 0;
+        check(net::latestTraffic(&got, &gotSeq) && gotSeq == 2, "stale TRAFFIC seq is dropped");
     }
 
     // ---- PING -> PONG -----------------------------------------------------------------------

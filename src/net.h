@@ -74,6 +74,7 @@ uint32_t sessionId();
 
 // ---- game thread -> net thread (all non-blocking, mutex-guarded queues) ----
 void sendSnapshot(const netproto::Snapshot& s);   // latest-only: overwrites an unsent one
+void sendTraffic(const netproto::Traffic& t);     // latest-only, same pattern (host -> client traffic list, 0.4.0)
 void sendHello(const std::string& name, uint64_t pedModelKey);
 void sendWelcome(const std::string& name, uint64_t pedModelKey);  // host: answer to a HELLO
 void sendEvent(netproto::EventKind kind, uint64_t a, int64_t b);  // reliable (ACK + retry)
@@ -83,6 +84,9 @@ void sendBye();                                   // best effort, sent at once (
 // ---- net thread -> game thread (call from the script fiber / test loop) ----
 // Latest received snapshot (double buffer). Returns false when none has arrived yet.
 bool latestSnapshot(netproto::Snapshot* out, uint32_t* seqOut);
+// Latest received traffic list (same latest-only discipline as the snapshot,
+// with its own seq baseline). Returns false when none has arrived yet.
+bool latestTraffic(netproto::Traffic* out, uint32_t* seqOut);
 // Pop one received non-snapshot packet (HELLO / WELCOME / EVENT / PONG / BYE).
 bool pollInbox(Inbox* out);
 

@@ -42,6 +42,8 @@ bool g_havePeer = false;
 std::mutex g_outMutex;
 bool g_snapPending = false;
 netproto::Snapshot g_snapOut{};
+bool g_trafPending = false;
+netproto::Traffic g_trafOut{};
 std::deque<std::vector<uint8_t>> g_outRaw;   // HELLO / PING / BYE: already-encoded packets
 struct PendingEvent {
     netproto::Event pkt;
@@ -52,7 +54,7 @@ std::deque<PendingEvent> g_events;
 
 // Sequence counters (net thread owns the ones it stamps; game-thread helpers stamp theirs
 // under g_outMutex, which the net thread also holds when it reads the queues).
-uint32_t g_seqSnap = 0, g_seqHello = 0, g_seqPing = 0, g_seqBye = 0, g_seqEvent = 0;
+uint32_t g_seqSnap = 0, g_seqHello = 0, g_seqPing = 0, g_seqBye = 0, g_seqEvent = 0, g_seqTraffic = 0;
 
 // ---- inbound (net thread writes, game thread reads) ----
 std::mutex g_inMutex;
@@ -62,6 +64,10 @@ uint32_t g_snapInSeq = 0;
 uint32_t g_snapInSession = 0;  // session the buffered snapshot belongs to: a snapshot
                                // from another session starts a fresh seq baseline
                                // instead of being dropped as "stale" (0.2.1)
+bool g_trafInValid = false;
+netproto::Traffic g_trafIn{};
+uint32_t g_trafInSeq = 0;
+uint32_t g_trafInSession = 0;  // same per-session seq baseline discipline as the snapshot
 std::deque<Inbox> g_inbox;
 
 // EVENT receive de-duplication (0.2.1): the last EVENT seq delivered to the inbox,
@@ -117,7 +123,8 @@ void resetNetSessionState() {
         g_outRaw.clear();
         g_events.clear();
         g_snapPending = false;
-        g_seqSnap = g_seqHello = g_seqPing = g_seqBye = g_seqEvent = 0;
+        g_trafPending = false;
+        g_seqSnap = g_seqHello = g_seqPing = g_seqBye = g_seqEvent = g_seqTraffic = 0;
     }
     {
         std::lock_guard<std::mutex> lk(g_inMutex);
@@ -125,6 +132,9 @@ void resetNetSessionState() {
         g_snapInValid = false;
         g_snapInSeq = 0;
         g_snapInSession = 0;
+        g_trafInValid = false;
+        g_trafInSeq = 0;
+        g_trafInSession = 0;
     }
     g_eventRxSession = 0;
     g_eventRxSeq = 0;
@@ -149,6 +159,13 @@ void flushOutbound(SOCKET s) {
             netproto::initHeader(pkt.h, netproto::Type::Snapshot, ++g_seqSnap, g_session.load());
             rawSend(s, &pkt, sizeof pkt, to);
             g_snapPending = false;
+        }
+        // Traffic list: latest-only with its own seq, same as the snapshot.
+        if (g_trafPending && haveTo) {
+            netproto::Traffic pkt = g_trafOut;
+            netproto::initHeader(pkt.h, netproto::Type::Traffic, ++g_seqTraffic, g_session.load());
+            rawSend(s, &pkt, sizeof pkt, to);
+            g_trafPending = false;
         }
     }
     // Raw one-shot packets (HELLO / PING / BYE): already encoded by the caller. HELLO goes
@@ -270,6 +287,25 @@ void handlePacket(SOCKET s, const uint8_t* data, size_t len, const sockaddr_in& 
             g_snapIn = snap;
             g_snapInSeq = h.seq;
             g_snapInValid = true;
+        }
+        break;
+    }
+    case netproto::Type::Traffic: {
+        if (len < sizeof(netproto::Traffic)) return;
+        netproto::Traffic traf;
+        std::memcpy(&traf, data, sizeof traf);
+        std::lock_guard<std::mutex> lk(g_inMutex);
+        if (h.sessionId != g_trafInSession) {
+            // First traffic list of a different session: restart the seq
+            // baseline, exactly like the snapshot buffer above (0.2.1 lesson).
+            g_trafInSession = h.sessionId;
+            g_trafInSeq = 0;
+            g_trafInValid = false;
+        }
+        if (!g_trafInValid || h.seq > g_trafInSeq) {  // latest-only, like the snapshot
+            g_trafIn = traf;
+            g_trafInSeq = h.seq;
+            g_trafInValid = true;
         }
         break;
     }
@@ -426,6 +462,12 @@ void sendSnapshot(const netproto::Snapshot& s) {
     g_snapPending = true;
 }
 
+void sendTraffic(const netproto::Traffic& t) {
+    std::lock_guard<std::mutex> lk(g_outMutex);
+    g_trafOut = t;
+    g_trafPending = true;
+}
+
 void sendHello(const std::string& name, uint64_t pedModelKey) {
     netproto::Hello pkt;
     uint32_t seq;
@@ -480,6 +522,14 @@ bool latestSnapshot(netproto::Snapshot* out, uint32_t* seqOut) {
     if (!g_snapInValid) return false;
     if (out) *out = g_snapIn;
     if (seqOut) *seqOut = g_snapInSeq;
+    return true;
+}
+
+bool latestTraffic(netproto::Traffic* out, uint32_t* seqOut) {
+    std::lock_guard<std::mutex> lk(g_inMutex);
+    if (!g_trafInValid) return false;
+    if (out) *out = g_trafIn;
+    if (seqOut) *seqOut = g_trafInSeq;
     return true;
 }
 

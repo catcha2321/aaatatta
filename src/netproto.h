@@ -13,6 +13,14 @@
 //             flag bit 7, which was unused before, so the wire size and the
 //             version stay at v3: an older build ignores the bit and falls back
 //             to the pre-0.2.0 duplicate-vehicle behaviour for a riding peer.
+//             v4 (0.4.0) appends the sender's vehicle damage state (burst-tyre
+//             and broken-window bit masks + engine health) to the vehicle block,
+//             so the wire size grows and the version goes up: v3 builds cannot
+//             talk to v4 builds.
+//   TRAFFIC:  host -> client only, ~7 Hz, latest-only like SNAPSHOT: the ambient
+//             vehicles around the host (at most kMaxTrafficVehicles), for the
+//             client's optional nearby-traffic reproduction (0.4.0). A separate
+//             message type, so the snapshot format is untouched by it.
 //   EVENT:   both ways, reliable: ACK + retransmit, at most 3 tries (see net.cpp)
 //   ACK:     acknowledges an EVENT seq
 //   PING:    carries the sender's tick counter; the peer echoes it back as PONG
@@ -26,7 +34,7 @@
 namespace netproto {
 
 constexpr uint32_t kMagic = 0x314D504Du;  // 'MPM1' as little-endian bytes M,P,M,1
-constexpr uint16_t kVersion = 3;          // v3 (0.1.5): Snapshot carries weather + combat state; EVENT Damage
+constexpr uint16_t kVersion = 4;          // v4 (0.4.0): Snapshot carries vehicle damage state; TRAFFIC message; EVENT VehicleExploded (v3 was 0.1.5: weather + combat state; EVENT Damage)
 constexpr size_t kMaxName = 32;           // bytes of UTF-8, not counting the NUL we add locally
 constexpr size_t kMaxPacket = 512;        // every packet type fits well inside this
 
@@ -39,6 +47,7 @@ enum class Type : uint16_t {
     Ping = 6,
     Pong = 7,
     Bye = 8,
+    Traffic = 9,  // host -> client ambient-vehicle list (0.4.0), latest-only
 };
 
 enum class EventKind : uint32_t {
@@ -48,6 +57,8 @@ enum class EventKind : uint32_t {
     Respawned = 4,
     Bye = 5,
     Damage = 6,         // a = HP damage the sender dealt to the receiver's player (PvP)
+    VehicleExploded = 7,  // the vehicle the sender was driving is dead (0.4.0): the
+                          // receiver explodes its reproduction of that vehicle
 };
 
 // Snapshot flags (Snapshot::flags).
@@ -62,6 +73,9 @@ constexpr uint8_t kFlagRidingRemote = 1 << 7;  // sender is a passenger in the *
                                                // seat (Snapshot::seat) is their seat in it, and the receiver
                                                // seats the reproduced ped in the vehicle they are driving
                                                // themselves instead of spawning a second copy of the car
+
+// Snapshot::vehStateFlags (protocol v4, vehicle damage state of the sender's vehicle).
+constexpr uint8_t kVehStateValid = 1 << 0;  // vehTyreMask / vehWindowMask / vehEngineHealth hold the sender's vehicle damage state
 
 // Snapshot::combatFlags (PvP attack state of the sender's own ped).
 constexpr uint8_t kCombatMelee = 1 << 0;     // IS_PED_IN_MELEE_COMBAT
@@ -122,6 +136,13 @@ struct Snapshot {
     // flags & kFlagWeatherValid. The host is the authority, like the clock: the
     // client applies it on connect and whenever it changes (see online.cpp).
     uint32_t weatherHash = 0;
+    // Vehicle damage state (protocol v4): valid only when the sender is in a
+    // vehicle AND vehStateFlags & kVehStateValid. The receiver applies the
+    // differences to its reproduction of that vehicle (see online.cpp).
+    uint8_t vehTyreMask = 0;    // bit w (0..7) set: tyre w is burst (IS_VEHICLE_TYRE_BURST)
+    uint8_t vehWindowMask = 0;  // bit w (0..7) set: window w is NOT intact (IS_VEHICLE_WINDOW_INTACT == false)
+    int16_t vehEngineHealth = 0;  // GET_VEHICLE_ENGINE_HEALTH of the sender's vehicle, rounded (game range is about -4000..1000)
+    uint8_t vehStateFlags = 0;  // kVehState*
 };
 
 struct Event {
@@ -135,6 +156,29 @@ struct Ack {
     Header h;                 // type = Type::Ack; seq echoes the EVENT seq being acknowledged
 };
 
+// Nearby traffic (0.4.0): the host lists the ambient vehicles around itself and
+// the client (with Sync Nearby Traffic on) reproduces them. Full-state every
+// packet: a slot that vanishes from the list is a vehicle the host no longer
+// tracks (out of range, or pushed out of the nearest-kMaxTrafficVehicles set).
+constexpr int kMaxTrafficVehicles = 10;
+
+struct TrafficVehicle {
+    uint8_t slot = 0;         // host-assigned stable id, 0..kMaxTrafficVehicles-1
+    uint64_t modelKey = 0;
+    float pos[3] = {};
+    float vel[3] = {};        // derived from position deltas on the host, like Snapshot::vel
+    float heading = 0;        // radians
+    int16_t engineHealth = 0; // GET_VEHICLE_ENGINE_HEALTH, rounded
+    uint8_t tyreMask = 0;     // same encoding as Snapshot::vehTyreMask
+    uint8_t windowMask = 0;   // same encoding as Snapshot::vehWindowMask
+};
+
+struct Traffic {
+    Header h;                 // type = Type::Traffic
+    uint8_t count = 0;        // valid entries in vehicles[], 0..kMaxTrafficVehicles
+    TrafficVehicle vehicles[kMaxTrafficVehicles];
+};
+
 struct PingPong {
     Header h;                 // type = Type::Ping or Type::Pong
     uint32_t tickMs = 0;      // sender's own millisecond tick (GET_GAME_TIMER on the game side,
@@ -143,10 +187,13 @@ struct PingPong {
 #pragma pack(pop)
 
 static_assert(sizeof(Header) == 16, "wire header size");
-static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 4 + 4, "wire snapshot size");
+static_assert(sizeof(Snapshot) == 16 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 8 + 12 + 12 + 12 + 4 + 4 + 4 + 5, "wire snapshot size");
 static_assert(sizeof(Hello) == 16 + 32 + 8, "wire hello size");
 static_assert(sizeof(Welcome) == 16 + 32 + 8, "wire welcome size");
 static_assert(sizeof(Event) == 16 + 4 + 8 + 8, "wire event size");
+static_assert(sizeof(TrafficVehicle) == 1 + 8 + 12 + 12 + 4 + 2 + 1 + 1, "wire traffic vehicle size");
+static_assert(sizeof(Traffic) == 16 + 1 + sizeof(TrafficVehicle) * kMaxTrafficVehicles, "wire traffic size");
+static_assert(sizeof(Traffic) <= kMaxPacket, "traffic packet fits the packet budget");
 
 // Fill a header for an outgoing packet.
 inline void initHeader(Header& h, Type t, uint32_t seq, uint32_t sessionId) {
