@@ -10,7 +10,9 @@
 // (coop.cpp) is not ticked and not linked from the menu, NPC and traffic sync, mission
 // sync. (Attack motion and PvP damage sync were added in 0.1.5 - see the PvP section
 // below. Riding in the other player's vehicle as a passenger was added in 0.2.0 - see
-// the passenger-sync sections below.)
+// the passenger-sync sections below. The PvP damage path was rebuilt in 0.3.0: a deep
+// HP buffer instead of one-shot deaths, plus the optional invisible hitbox proxy -
+// see the damage-setup and hitbox sections below.)
 #include "kerosene.h"
 #include "net.h"
 
@@ -98,6 +100,8 @@ constexpr int kTimeSyncThresholdSec = 60;   // client re-syncs its clock to the 
 constexpr double kAttackWindowSec = 0.4;    // PvP: while a reproduced melee attack plays, position placement pauses for this long so the fight task is not overwritten at once
 constexpr double kShotFxMinSec = 0.12;      // PvP: minimum spacing between reproduced bullet effects while the peer holds the trigger
 constexpr double kDamageAttribSec = 1.0;    // PvP: a drop in the remote ped's HP counts as ours if we were in melee/shooting within this window (when the damaged-by query has no answer)
+constexpr int kPvpHealthBuffer = 1000;      // PvP (0.3.0): HP pool of a damage-carrying reproduced ped (the visual in buffer mode, or the hitbox proxy). Deep enough that no single hit kills it here; trackRemoteDamage() measures the drop, forwards it and tops the pool back up at once, so the reproduction only ever dies when the peer's own player does (via the snapshot's dead flag)
+constexpr int kDamageEventCap = 100;        // PvP (0.3.0): most damage one hit may forward to the peer. SET_PED_SUFFERS_CRITICAL_HITS does not exist in this build's natives.h (no CRITICAL native at all), so this cap is what stops a citizen model's critical-hit maths from one-shotting the peer through a single lucky hit
 constexpr double kGroupRecheckSec = 1.0;    // PvP: how often the remote ped's relationship groups are re-read against the neutral target (0.1.7 group upkeep)
 constexpr double kGroupLogRepeatSec = 10.0; // PvP: while the same group drift persists, its log line repeats at most this often
 
@@ -118,6 +122,7 @@ struct Settings {
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
     bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
     bool velocityAssist = true;  // Animated mode: SET_ENTITY_VELOCITY helps the walk task track the target (online.ini velocity_assist); ON by default, OFF reproduces 0.2.0 exactly
+    bool hitboxProxy = true;  // PvP (0.3.0): an invisible citizen-model ped attached to the remote ped carries its damage, so a protagonist-model visual can be fought (online.ini hitbox_proxy); ON by default, and takes priority over Force Generic Ped Model
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -139,6 +144,7 @@ void loadCfg() {
         g_cfg.pvpMode = ini.geti("pvp_mode", 1) != 0;
         g_cfg.forceGenericModel = ini.geti("force_generic_model", 0) != 0;
         g_cfg.velocityAssist = ini.geti("velocity_assist", 1) != 0;
+        g_cfg.hitboxProxy = ini.geti("hitbox_proxy", 1) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -162,6 +168,7 @@ void saveCfg() {
     ini.seti("pvp_mode", g_cfg.pvpMode ? 1 : 0);
     ini.seti("force_generic_model", g_cfg.forceGenericModel ? 1 : 0);
     ini.seti("velocity_assist", g_cfg.velocityAssist ? 1 : 0);
+    ini.seti("hitbox_proxy", g_cfg.hitboxProxy ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -199,6 +206,15 @@ Vehicle g_remoteVeh;
 uint64_t g_remoteVehModel = 0;
 bool g_remoteVehSpawnBusy = false;
 bool g_remoteInVeh = false;
+// Hitbox proxy (0.3.0): an invisible citizen-model ped attached to g_remote,
+// carrying the damage the visual's own model will not take (protagonist models
+// cannot be targeted - the 0.1.7-0.2.0 field tests). Exists only while the peer
+// is on foot; see updateHitboxProxy() / spawnHitbox().
+Ped g_hitbox;
+uint64_t g_hitboxModel = 0;    // citizen model key g_hitbox was built from
+bool g_hitboxSpawnBusy = false;
+double g_hitboxNextTryAt = 0;  // a spawn attempt (failed or not) is retried at most every few seconds
+int g_hitboxLastHp = -1;       // HP of the hitbox as last tracked (buffer mode); -1 = not tracking
 // Passenger sync (0.2.0). Driver side: the peer is riding in *my* vehicle and the
 // reproduced ped is seated in it (g_remoteRideSeat is the seat it sits in).
 bool g_remoteRidingMine = false;
@@ -249,6 +265,11 @@ const char* remoteStateName() {
 // The reproduced ped is damageable exactly when PvP is on and the separate
 // invincible setting is off. With PvP off the peer is friendly scenery again.
 bool effectiveInvincible() { return g_cfg.remoteInvincible || !g_cfg.pvpMode; }
+
+// Hitbox proxy (0.3.0): the proxy is the damage path exactly when damage can
+// flow at all (same condition as the buffer mode it replaces on the visual)
+// and the menu toggle is on.
+bool hitboxProxyWanted() { return g_cfg.hitboxProxy && !effectiveInvincible(); }
 
 // Debug values for the Status menu row, written by applyRemote()/pollNet() every tick.
 enum class SyncState { Idle, Walk, Snap, Direct, Vehicle, Attack, Riding };
@@ -426,6 +447,203 @@ void maintainPvpGroups(double now) {
     }
 }
 
+// ---- PvP damage setup and the hitbox proxy (0.3.0) ------------------------------------------
+// A reproduced ped that can take damage is in exactly one of three setups:
+//   invincible  - effectiveInvincible(): no damage flows at all (stock 400 HP,
+//                 SET_ENTITY_INVINCIBLE + cannot-be-damaged, as before 0.3.0);
+//   buffer mode - the ped itself carries the damage, but on a kPvpHealthBuffer
+//                 HP pool instead of the stock pool, so no single hit (a citizen
+//                 model's critical-hit maths included) can kill it on this side.
+//                 trackRemoteDamage() measures each drop, forwards it to the
+//                 peer and tops the pool straight back up; the reproduction
+//                 dies only when the peer's own player dies;
+//   proxy mode  - the visual ped is scenery (invincible setup) and an invisible
+//                 citizen-model ped attached to it - the hitbox - carries the
+//                 damage in buffer mode instead. This is for models that cannot
+//                 be targeted at all (the protagonist models of the field
+//                 tests): the peer keeps their own look, the fight happens
+//                 against the citizen body hidden inside it.
+// proxyScenic says which side of the proxy split a *spawn* lands on: at spawn
+// time the hitbox itself may not exist yet, so the spawn setup predicts from
+// "proxy wanted and a citizen key is already acquired"; transitions on a live
+// ped (applyVisualDamageMode) look at the hitbox that actually exists.
+void applyDamageSetup(Ped p, bool proxyScenic) {
+    if (!game::exists(p)) return;
+    const engine::Handle h = toHandle(p);
+    if (effectiveInvincible() || proxyScenic) {
+        engine::entity::setHealth(h, 400);
+        engine::entity::setInvincible(h, true);
+        return;
+    }
+    // Buffer mode: raise both health pools (PED::SET_PED_MAX_HEALTH is the ped
+    // pool; engine::entity::setHealth raises the entity pool the health getter
+    // reads) and leave the ped fully damageable.
+    PED::SET_PED_MAX_HEALTH(p, kPvpHealthBuffer);
+    engine::entity::setHealth(h, kPvpHealthBuffer);
+    engine::entity::setInvincible(h, false);
+}
+
+// Re-apply the visual ped's damage setup after a transition that changed which
+// ped carries the damage (hitbox spawned / removed, invincibility toggled).
+void applyVisualDamageMode() {
+    if (!game::exists(g_remote)) return;
+    applyDamageSetup(g_remote, hitboxProxyWanted() && game::exists(g_hitbox));
+    g_remoteLastHp = -1;  // the setup may have changed the pool: re-baseline the delta tracker
+}
+
+// Remove the hitbox proxy, if any, and hand the damage back to the visual ped
+// (a no-op for the visual when it is being deleted too: applyVisualDamageMode
+// checks that it still exists). Called from every cleanup path that removes
+// the visual, so the pair can never be left half-deleted. Safe to call every
+// tick: with no hitbox in place it does nothing at all - in particular it does
+// NOT re-apply the visual's damage setup, which would top its HP pool back up
+// and re-baseline the damage tracker.
+void deleteHitbox() {
+    Ped p = g_hitbox;
+    g_hitbox = Ped{};
+    g_hitboxModel = 0;
+    g_hitboxLastHp = -1;
+    if (!game::exists(p)) return;
+    ENTITY::DETACH_ENTITY(p, TRUE, TRUE);
+    jobs::post("Online: removing hitbox proxy", [p]() mutable {
+        Ped x = p;
+        game::deleteEntity(x);
+    });
+    applyVisualDamageMode();
+}
+
+// Set up a freshly created hitbox ped and pin it to the visual ped.
+void setupHitboxPed(Ped p, Ped visual) {
+    const engine::Handle h = toHandle(p);
+    engine::entity::keep(h);
+    // Same side washout as the visual (setupRemotePed): with PvP on the ped is a
+    // neutral, damageable non-group-member; the PvP-off branch is unreachable
+    // while the proxy is wanted, but mirrors the visual's setup for safety.
+    if (g_cfg.pvpMode) {
+        applyPvpUnlock(p);
+    } else {
+        const engine::Handle me = toHandle(game::me());
+        engine::ped::setSide(h, engine::ped::side(me));
+        engine::ped::ignoreEvents(h);
+    }
+    engine::ped::stripLaw(h);
+    // The hitbox is the pair's damage carrier: buffer mode (see above).
+    PED::SET_PED_MAX_HEALTH(p, kPvpHealthBuffer);
+    engine::entity::setHealth(h, kPvpHealthBuffer);
+    engine::entity::setInvincible(h, false);
+    ENTITY::SET_ENTITY_VISIBLE(p, TRUE);
+    ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
+    ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
+    engine::ped::clearTasks(h, false);
+    // Invisible but present: alpha 0, and deliberately NOT SET_ENTITY_VISIBLE
+    // (FALSE) - a fully invisible entity is the variant most likely to drop out
+    // of targeting altogether. Whether an alpha-0 ped can still be locked onto
+    // and hit is a field-test question (0.3.0 report); the alpha route is the
+    // one the design calls for, so it is what ships.
+    ENTITY::SET_ENTITY_ALPHA(p, 0, FALSE);
+    // No collision with the visual (two solid bodies on the same spot would
+    // push each other apart) or with the local player (an invisible body must
+    // never block their movement).
+    ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(p, visual, TRUE);
+    ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(visual, p, TRUE);
+    Ped me = game::me();
+    if (game::exists(me)) {
+        ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(p, me, TRUE);
+        ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(me, p, TRUE);
+    }
+    // Attach: there is no ATTACH_ENTITY_TO_ENTITY call anywhere in this
+    // repository to copy an argument pattern from, so this is the simplest
+    // form the SDK declares - bone 0, zero offset, zero rotation, every flag
+    // off. If the field test shows the hitbox lagging or offset, this call is
+    // the one to revisit (with evidence, not a guessed pattern).
+    ENTITY::ATTACH_ENTITY_TO_ENTITY(p, visual, 0, game::vec(0.f, 0.f, 0.f),
+                                    game::vec(0.f, 0.f, 0.f), FALSE, FALSE, FALSE, FALSE, 0);
+}
+
+// Spawn the hitbox proxy on the current visual ped (worker fiber: model load +
+// create must wait for the game, exactly like spawnRemotePed). The citizen key
+// comes from acquireGenericModel() - read from a real nearby human NPC, never
+// guessed. Until a key exists the visual carries the damage itself (buffer
+// mode); the tick's updateHitboxProxy() adds the hitbox the moment one can be
+// built, and its completion flips the visual to scenery.
+void spawnHitbox(double now) {
+    if (g_hitboxSpawnBusy || !g_genericModelKey) return;
+    if (!game::exists(g_remote) || game::exists(g_hitbox)) return;
+    g_hitboxSpawnBusy = true;
+    g_hitboxNextTryAt = now + 5.0;  // a failed attempt is not retried for a few seconds
+    const uint64_t key = g_genericModelKey;
+    const Ped visual = g_remote;
+    const Vector3 pos = game::coords(visual);
+    const float heading = game::heading(visual);
+    if (!jobs::post("Online: hitbox proxy", [key, visual, pos, heading]() mutable {
+        if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsPed(key)) {
+            game::releaseModel(key);
+            g_hitboxSpawnBusy = false;
+            // The visual may have been set up as scenery in expectation of this
+            // hitbox: hand the damage back to it (buffer mode) until the retry.
+            applyVisualDamageMode();
+            util::log("online: hitbox proxy: citizen model 0x%016llX would not load; the visual keeps the damage",
+                      (unsigned long long)key);
+            return;
+        }
+        Ped p;
+        const bool ok = game::createPed(key, pos, heading, &p);
+        game::releaseModel(key);
+        g_hitboxSpawnBusy = false;
+        if (!ok || !game::exists(p)) {
+            applyVisualDamageMode();  // same hand-back as the load failure above
+            util::log("online: hitbox proxy: could not create the hitbox ped (model 0x%016llX)",
+                      (unsigned long long)key);
+            return;
+        }
+        if (!game::exists(visual) || visual != g_remote) {
+            // The visual was rebuilt (or the session ended) while this job ran:
+            // the hitbox belongs to the ped it was made for, so drop it.
+            game::deleteEntity(p);
+            return;
+        }
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(p, TRUE, TRUE);
+        setupHitboxPed(p, visual);
+        g_hitbox = p;
+        g_hitboxModel = key;
+        g_hitboxLastHp = -1;  // fresh ped: HP tracking starts from its buffer pool
+        applyVisualDamageMode();  // the visual is scenery from here on
+        util::log("online: hitbox proxy spawned (model 0x%016llX, attached to the remote ped)",
+                  (unsigned long long)key);
+    })) {
+        g_hitboxSpawnBusy = false;  // job queue full: try again next tick
+    }
+}
+
+// Keep the hitbox proxy in step with the session, once per tick after
+// applyRemote(): it exists only while the proxy is the damage path, the visual
+// ped exists and the peer is on foot. Vehicle and riding transitions are also
+// handled where they happen (applyRemote deletes the hitbox as they start);
+// this is the spawn side plus the safety net for everything else (toggle off,
+// the game dropping the hitbox, the hitbox dying despite its buffer).
+void updateHitboxProxy(double now) {
+    if (!hitboxProxyWanted() || !game::exists(g_remote) || g_remoteSpawnBusy) {
+        deleteHitbox();
+        return;
+    }
+    const bool peerInVeh = g_snapLast.valid &&
+        (g_snapLast.s.flags & (netproto::kFlagInVehicle | netproto::kFlagRidingRemote)) != 0;
+    if (peerInVeh || g_remoteInVeh || g_remoteRidingMine) {
+        deleteHitbox();
+        return;
+    }
+    if (game::exists(g_hitbox)) {
+        if (PED::IS_PED_DEAD_OR_DYING(g_hitbox, FALSE)) {
+            util::log("online: hitbox proxy died despite its buffer; respawning it");
+            deleteHitbox();  // respawned below on a later tick
+        }
+        return;
+    }
+    if (!g_genericModelKey) return;  // visual-only until a citizen model is acquired
+    if (now < g_hitboxNextTryAt) return;  // last attempt is still fresh (see spawnHitbox)
+    spawnHitbox(now);
+}
+
 // ---- remote entity lifecycle ---------------------------------------------------------------
 void setupRemotePed(Ped p) {
     // coop.cpp setUp(), with "ours" always true: the remote ped is always one we made.
@@ -445,12 +663,15 @@ void setupRemotePed(Ped p) {
         engine::ped::ignoreEvents(h);
     }
     engine::ped::stripLaw(h);
-    engine::entity::setHealth(h, 400);
     ENTITY::SET_ENTITY_VISIBLE(p, TRUE);
     ENTITY::RESET_ENTITY_ALPHA(p);
     ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
     ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
-    engine::entity::setInvincible(h, effectiveInvincible());
+    // Damage setup (0.3.0, see the damage-setup section above): invincible, HP
+    // buffer, or - when the hitbox proxy is wanted and a citizen key is already
+    // acquired, so the hitbox is about to be attached - scenery, with the
+    // hitbox carrying the damage instead.
+    applyDamageSetup(p, hitboxProxyWanted() && g_genericModelKey != 0);
     engine::ped::clearTasks(h, false);
 }
 
@@ -462,6 +683,7 @@ void removeBlip() {
 
 void deleteRemoteEntities(bool keepBlip = false) {
     if (!keepBlip) removeBlip();
+    deleteHitbox();  // the hitbox is attached to the visual: it goes with it (0.3.0)
     Ped p = g_remote;
     Vehicle v = g_remoteVeh;
     g_remote = Ped{};
@@ -504,6 +726,7 @@ void deleteRemoteEntities(bool keepBlip = false) {
 // lost (fell out of the world): the lifecycle respawns it right after. The delete job is
 // queued before the spawn job, and jobs run FIFO on the worker fiber.
 void deleteRemotePedOnly() {
+    deleteHitbox();  // attached to the ped being dropped: it goes with it (0.3.0)
     Ped p = g_remote;
     g_remote = Ped{};
     g_remoteModel = 0;
@@ -566,8 +789,12 @@ void spawnRemotePed(const netproto::Snapshot& s) {
     const bool knownBad = g_failedModelKey == key;
     // Force Generic Ped Model (0.1.7): while the toggle is on and a citizen model
     // key has been acquired, the ped is built from that key instead of the peer's.
+    // The hitbox proxy (0.3.0) takes priority when both are on: the visual then
+    // keeps the peer's model and the citizen key goes to the hitbox instead.
     const uint64_t genericKey =
-        (g_cfg.forceGenericModel && g_genericModelKey && g_genericModelKey != key) ? g_genericModelKey : 0;
+        (g_cfg.forceGenericModel && !hitboxProxyWanted() && g_genericModelKey && g_genericModelKey != key)
+            ? g_genericModelKey : 0;
+    deleteHitbox();  // a (re)build replaces the visual: its hitbox goes with it and is re-added by updateHitboxProxy()
     g_remoteSpawnBusy = true;
     g_remoteState = RemoteState::Spawning;
     const Vector3 pos = game::vec(s.pos[0], s.pos[1], s.pos[2]);
@@ -646,9 +873,12 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_attackActive = false;
         g_peerMeleeWas = false;
         removeBlip();  // re-attach to the new ped on the next tick
-        util::log("online: remote player spawned (model 0x%016llX%s)", (unsigned long long)useKey,
+        util::log("online: remote player spawned (model 0x%016llX%s%s)", (unsigned long long)useKey,
                   generic ? ", generic (Force Generic Ped Model)"
-                          : fallback ? ", fallback for the peer's model" : "");
+                          : fallback ? ", fallback for the peer's model" : "",
+                  (hitboxProxyWanted() && g_genericModelKey)
+                      ? ", hitbox proxy visual (its damage rides on the invisible hitbox)"
+                      : "");
     })) {
         g_remoteSpawnBusy = false;  // job queue full: try again next tick
         g_remoteState = RemoteState::None;
@@ -669,7 +899,10 @@ void spawnRemotePed(const netproto::Snapshot& s) {
 // key is acquired, a ped built from the peer's model is rebuilt from the citizen
 // model, so the toggle takes effect mid-session.
 void acquireGenericModel(double now) {
-    if (!g_cfg.forceGenericModel || g_genericModelKey) return;
+    // The citizen key feeds two features: Force Generic Ped Model (the visual
+    // itself is built from it) and the hitbox proxy (0.3.0, an invisible second
+    // ped built from it). Either one being on is enough to scan for a key.
+    if ((!g_cfg.forceGenericModel && !g_cfg.hitboxProxy) || g_genericModelKey) return;
     if (now - g_lastGenericScanAt < 1.0) return;
     g_lastGenericScanAt = now;
     const uint64_t peerKey = g_snapLast.valid ? g_snapLast.s.pedModelKey : 0;
@@ -679,9 +912,14 @@ void acquireGenericModel(double now) {
         const uint64_t k = game::modelOf(p);
         if (!k || k == peerKey) continue;
         g_genericModelKey = k;
-        util::log("online: Force Generic Ped Model: citizen model 0x%016llX acquired from a nearby ped",
+        util::log("online: citizen model 0x%016llX acquired from a nearby ped (generic model / hitbox proxy)",
                   (unsigned long long)k);
-        if (game::exists(g_remote) && !g_remoteUsingGeneric) deleteRemotePedOnly();
+        // Rebuild from the citizen model only for Force Generic itself - and
+        // only when the hitbox proxy is not taking over, since the proxy keeps
+        // the peer's model on the visual and uses the key for the hitbox.
+        if (g_cfg.forceGenericModel && !hitboxProxyWanted() && game::exists(g_remote) &&
+            !g_remoteUsingGeneric)
+            deleteRemotePedOnly();
         return;
     }
 }
@@ -1237,6 +1475,7 @@ void applyRemote(double now) {
     // priority over both the vehicle and the on-foot paths.
     const bool ridingMine = (cur.flags & netproto::kFlagRidingRemote) != 0;
     if (ridingMine) {
+        deleteHitbox();  // the hitbox exists only while the peer is on foot (0.3.0)
         if (game::exists(g_remoteVeh)) dropRemoteVehicle();  // no second copy of the car
         g_remoteInVeh = false;
         Ped me = game::me();
@@ -1290,6 +1529,7 @@ void applyRemote(double now) {
 
     const bool inVeh = (cur.flags & netproto::kFlagInVehicle) != 0 && !ridingMine;
     if (inVeh) {
+        deleteHitbox();  // the hitbox exists only while the peer is on foot (0.3.0)
         // Vehicle path: make sure the reproduced vehicle exists, the ped sits in it,
         // and the vehicle (not the ped) is what we move.
         if (cur.vehModelKey && (!game::exists(g_remoteVeh) || g_remoteVehModel != cur.vehModelKey))
@@ -1558,40 +1798,71 @@ void applyRemote(double now) {
 }
 
 // ---- PvP damage tracking (sender side) ------------------------------------------------------
-// While PvP is on, watch the reproduced ped's health in *this* game. A drop is damage
-// somebody here dealt to it; only the part attributable to the local player is sent to
-// the peer as a Damage EVENT (reliable, ACK + retransmit) - the peer applies it to
-// their own player, whose health is the one that matters. Attribution: the game's
-// damaged-by query for the local player, or (when it has no answer) the local player
-// having been in melee combat / shooting within kDamageAttribSec. Environmental
-// damage (a random car running the ped over, falls, NPCs) has neither and is dropped.
-// The attribution record is cleared after every judged drop, so one hit cannot be
-// counted twice.
+// While PvP damage can flow, watch the health of the ped that carries the damage
+// in *this* game - the hitbox proxy while it exists, the reproduced ped itself
+// otherwise (see the damage-setup section). Both carry a kPvpHealthBuffer HP
+// pool (0.3.0): a drop is damage somebody here dealt to it, measured as a delta
+// against the last tracked value, and the pool is topped straight back up to
+// the buffer whatever dealt the damage, so the reproduction can never die on
+// this side - it dies only when the peer's own player does, which arrives
+// through the snapshot's dead flag and the lifecycle's respawn path. Only the
+// part attributable to the local player is sent to the peer as a Damage EVENT
+// (reliable, ACK + retransmit), capped at kDamageEventCap per hit - the peer
+// applies it to their own player, whose health is the one that matters.
+// Attribution: the game's damaged-by query for the local player, or (when it
+// has no answer) the local player having been in melee combat / shooting
+// within kDamageAttribSec. Environmental damage (a random car running the ped
+// over, falls, NPCs) has neither and is dropped. The attribution record is
+// cleared after every judged drop, so one hit cannot be counted twice.
+void trackPedDamage(Ped p, int* lastHp, double now) {
+    const int hp = ENTITY::GET_ENTITY_HEALTH(p);
+    if (*lastHp < 0) {
+        *lastHp = hp;
+        return;
+    }
+    if (hp >= *lastHp) {
+        *lastHp = hp;
+        return;
+    }
+    const int dmg = *lastHp - hp;
+    Ped me = game::me();
+    bool mine = false;
+    if (game::exists(me)) {
+        mine = engine::entity::damagedBy(toHandle(p), toHandle(me)) ||
+               now - g_lastLocalAttackAt <= kDamageAttribSec;
+    }
+    if (mine && dmg > 0) {
+        const int send = std::min(dmg, kDamageEventCap);
+        net::sendEvent(netproto::EventKind::Damage, uint64_t(send), 0);
+        util::log("online: dealt %d damage to the remote player (sent %d, per-hit cap %d)",
+                  dmg, send, kDamageEventCap);
+    }
+    ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(p);
+    // Topped back up at once, whoever dealt it: the pool is a measuring device,
+    // not a health bar (0.3.0).
+    ENTITY::SET_ENTITY_HEALTH(p, kPvpHealthBuffer, Entity{}, FALSE, FALSE);
+    *lastHp = kPvpHealthBuffer;
+}
+
 void trackRemoteDamage(double now) {
-    if (!g_cfg.pvpMode || !game::exists(g_remote)) {
+    if (!g_cfg.pvpMode || effectiveInvincible()) {
+        // No damage path is live (PvP off, or the reproduction is invincible):
+        // the buffer measurement is not run at all.
+        g_remoteLastHp = -1;
+        g_hitboxLastHp = -1;
+        return;
+    }
+    // The hitbox carries the damage while the proxy is up; the visual's own HP
+    // is scenery then and is not watched.
+    if (hitboxProxyWanted() && game::exists(g_hitbox)) {
+        trackPedDamage(g_hitbox, &g_hitboxLastHp, now);
+        return;
+    }
+    if (!game::exists(g_remote)) {
         g_remoteLastHp = -1;
         return;
     }
-    const int hp = ENTITY::GET_ENTITY_HEALTH(g_remote);
-    if (g_remoteLastHp < 0) {
-        g_remoteLastHp = hp;
-        return;
-    }
-    if (hp < g_remoteLastHp) {
-        const int dmg = g_remoteLastHp - hp;
-        Ped me = game::me();
-        bool mine = false;
-        if (game::exists(me)) {
-            mine = engine::entity::damagedBy(toHandle(g_remote), toHandle(me)) ||
-                   now - g_lastLocalAttackAt <= kDamageAttribSec;
-        }
-        if (mine && dmg > 0) {
-            net::sendEvent(netproto::EventKind::Damage, uint64_t(dmg), 0);
-            util::log("online: dealt %d damage to the remote player (sent)", dmg);
-        }
-        ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(g_remote);
-    }
-    g_remoteLastHp = hp;
+    trackPedDamage(g_remote, &g_remoteLastHp, now);
 }
 
 // Blip + overhead name for the reproduced ped. While the peer is out of spawn range
@@ -1874,10 +2145,17 @@ int buildMenu() {
                 fb = util::fmt(" (fallback model 0x%016llX)", (unsigned long long)g_remoteModel);
             else if (g_remoteUsingGeneric && ex)
                 fb = util::fmt(" (generic model 0x%016llX)", (unsigned long long)g_remoteModel);
-            return util::fmt("%s | handle %llu | model 0x%016llX%s | %.0f m | %s",
+            std::string hb;
+            if (game::exists(g_hitbox))
+                hb = util::fmt(" | hitbox attached (model 0x%016llX)", (unsigned long long)g_hitboxModel);
+            else if (g_cfg.hitboxProxy && g_cfg.pvpMode)
+                hb = " | hitbox not spawned";
+            else
+                hb = " | hitbox off";
+            return util::fmt("%s | handle %llu | model 0x%016llX%s | %.0f m | %s%s",
                              ex ? "exists" : "missing",
                              (unsigned long long)(ex ? g_remote.a : 0),
-                             (unsigned long long)want, fb.c_str(), d, st);
+                             (unsigned long long)want, fb.c_str(), d, st, hb.c_str());
         })
         .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards the synced position (the original 0.1.0 task hybrid, restored in 0.1.8); small errors are closed by the walk task itself - a led task target and an error-based speed boost - and it only snaps directly at 5 m or more of drift. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
@@ -1902,13 +2180,21 @@ int buildMenu() {
             // sure the new mode is what the game actually runs.
             if (game::exists(g_remote)) deleteRemotePedOnly();
         })
-        .toggle("Force Generic Ped Model", &g_cfg.forceGenericModel, "Test aid for the PvP target-lock problem: build the other player's character from an ordinary citizen model picked up from a nearby NPC, instead of the model they actually use. If they become targetable with this on, the lock belongs to their model (e.g. a protagonist model like Jason/Lucia); if nothing changes, the lock is not about the model. Changing this rebuilds the other player's character. Off by default.", [] {
+        .toggle("Hitbox Proxy", &g_cfg.hitboxProxy, "On (default): the other player's character keeps their own model for looks, movement and vehicles, but the damage is carried by a second, invisible ped - an ordinary citizen model, made transparent with alpha 0 and attached to their character - because some models (the protagonists) cannot be targeted or damaged directly. You aim and fight at the invisible citizen body; the damage you deal to it is what gets sent to the other player. The invisible ped exists only while they are on foot. While this is on it takes priority over Force Generic Ped Model below: their character is NOT rebuilt from the citizen model. Saved as hitbox_proxy in online.ini.", [] {
+            saveCfg();
+            if (!g_cfg.hitboxProxy) deleteHitbox();  // the visual takes its damage back (buffer mode)
+            // Turning it on needs no action here: the next tick attaches the hitbox.
+        })
+        .toggle("Force Generic Ped Model", &g_cfg.forceGenericModel, "Test aid for the PvP target-lock problem: build the other player's character from an ordinary citizen model picked up from a nearby NPC, instead of the model they actually use. If they become targetable with this on, the lock belongs to their model (e.g. a protagonist model like Jason/Lucia); if nothing changes, the lock is not about the model. Changing this rebuilds the other player's character. Off by default. Has no effect while Hitbox Proxy (above) is on - the proxy takes priority.", [] {
             saveCfg();
             if (game::exists(g_remote)) deleteRemotePedOnly();  // rebuild with the new model choice
         })
         .toggle("Remote Player Invincible", &g_cfg.remoteInvincible, "Extra protection: the other player's character takes no damage in your game even with PvP Mode on. Off by default (and PvP Mode off also makes it invincible).", [] {
             saveCfg();
-            if (game::exists(g_remote)) engine::entity::setInvincible(toHandle(g_remote), effectiveInvincible());
+            if (game::exists(g_remote)) {
+                if (effectiveInvincible()) deleteHitbox();  // no damage path at all while invincible
+                applyVisualDamageMode();
+            }
         })
         .toggle("Sync Time", &g_cfg.syncTime, "Client only: match the host's time of day when you connect, and re-sync when it drifts by a game minute or more. The host's clock is the authority - the host never takes yours. On by default.", [] {
             saveCfg();
@@ -1969,6 +2255,7 @@ void tick(double now) {
         acquireGenericModel(now);
         updateRemoteLifecycle(now);
         applyRemote(now);
+        updateHitboxProxy(now);
         maintainPvpGroups(now);
         trackRemoteDamage(now);
         drawRemoteMarkers();
