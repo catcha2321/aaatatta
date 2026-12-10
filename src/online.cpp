@@ -32,8 +32,10 @@ namespace online {
 namespace {
 
 // ---- tuning constants (Phase 1 report, section 5.4; stop/drift fixes in 0.1.1) ----------
-constexpr float kStopDeadzoneM = 0.4f;      // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only). Was 0.35 up to 0.1.5.
+constexpr float kStopDeadzoneM = 0.4f;      // on foot: horizontal error below this AND peer slower than kStopSpeedMps -> hard stop (clear tasks once, heading only). Was 0.35 up to 0.1.5. Since 0.5.1 this is only the full stop's grace period (see kFullStopHoldSec); the settle itself is the full stop below.
 constexpr float kStopSpeedMps = 0.15f;      // peer speed below this counts as "stopped": no go-to task, and dead reckoning uses zero velocity (foot and vehicle)
+constexpr double kFullStopHoldSec = 0.250;  // 0.5.1: the peer's speed staying below kStopSpeedMps for this long enters the full stop (tasks cleared + velocity zeroed once, one settle placement, then nothing is issued until the peer moves again). Field report: the old instantaneous deadzone let the ped keep its walk cycle after the peer had stopped, and the resting position stayed slightly off
+constexpr float kFullStopSettleErrM = 0.15f;  // 0.5.1: on entering the full stop, a remaining 3D error at/above this is settled with exactly one NO_OFFSET placement (below it, the ped is already where it should be and is not written at all)
 // Animated (Task) movement: the on-foot reproduction of the original 0.1.0 build,
 // restored verbatim in 0.1.8. In the field it was the build whose gait felt most
 // natural, while the later Direct Lerp default (0.1.3) slid the ped around and
@@ -71,6 +73,14 @@ constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped
 // kTaskLeadMoveSec, clamped to kTaskLeadMoveMaxM, which puts the target roughly
 // 3-5 m ahead at running speed and keeps the ped at full pace instead of letting
 // it arrive. At low speed or stopped, the old short lead above applies.
+// 0.5.1 unified the stop control into a timed full stop (see kFullStopHoldSec):
+// the 0.1.8 velocity deadzone below cleared the tasks the first frame the peer
+// looked stopped, but the ped could still be mid-stride on a velocity the game
+// kept, and nothing ever closed the last few centimetres of resting error -
+// the peer stood still while the reproduction kept walking in place, slightly
+// off position. Now a peer slow for kFullStopHoldSec is stopped once and for
+// the rest of the stop: tasks cleared, velocity zeroed, one settle placement
+// if a real error remains, and no task or assist is issued until they move.
 constexpr float kTaskLeadMoveSec = 1.0f;    // 0.2.0: lead time while the peer is moving (peer speed x this = lead distance)
 constexpr float kTaskLeadMoveMaxM = 5.0f;   // 0.2.0: the moving lead is clamped to this length (horizontal)
 constexpr float kTaskLeadMoveMinMps = 0.5f; // 0.2.0: peer horizontal speed at/above this counts as "moving" for the long lead
@@ -86,8 +96,14 @@ constexpr float kTaskSpeedMaxMps = 4.5f;    // 0.1.9: the boosted task speed nev
 // cycle is not overwritten the way 0.1.9's per-frame placement overwrote it; the
 // velocity only biases where the task-driven ped drifts. The correction is
 // horizontal only and capped, so it can hurry a lagging ped but never fling it.
-constexpr float kVelAssistGain = 1.5f;       // 0.2.1: correction velocity per metre of horizontal error (1/s)
-constexpr float kVelAssistMaxCorrMps = 3.0f; // 0.2.1: cap on the correction part of the assisted velocity
+// 0.5.1 retune: the 0.2.1 gain (1.5) and cap (3.0) could overshoot - the ped
+// hurried past the target, came back, and the error never quite settled (field
+// report, with the full stop above). The correction is gentler now and has a
+// deadband, so inside kVelAssistDeadbandM of the target the ped's velocity is
+// exactly the peer's and no correction accumulates at all.
+constexpr float kVelAssistGain = 1.0f;       // correction velocity per metre of horizontal error (1/s). Was 1.5 in 0.2.1.
+constexpr float kVelAssistMaxCorrMps = 2.0f; // cap on the correction part of the assisted velocity. Was 3.0 in 0.2.1.
+constexpr float kVelAssistDeadbandM = 0.3f;  // 0.5.1: horizontal error below this gets no correction (the peer's own velocity is still applied verbatim)
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr int kVehEngineApplyThreshold = 50;  // vehicle damage sync (0.4.0): a reproduced vehicle's engine health is re-applied only when the received value drifts from the applied one by more than this - never overwritten per frame
 constexpr float kTyreBurstStrength = 1000.f;  // vehicle damage sync (0.4.0): the strength argument of SET_VEHICLE_TYRE_BURST. The SDK declares the parameter but documents no scale for it; 1000 is the full-burst value this passes (a field check is still owed - if a burst does not take in game, this argument is the first suspect)
@@ -119,6 +135,7 @@ constexpr double kShotFxMinSec = 0.12;      // PvP: minimum spacing between repr
 constexpr double kDamageAttribSec = 1.0;    // PvP: a drop in the remote ped's HP counts as ours if we were in melee/shooting within this window (when the damaged-by query has no answer)
 constexpr int kPvpHealthBuffer = 1000;      // PvP (0.3.0): HP pool of a damage-carrying reproduced ped (the visual in buffer mode, or the hitbox proxy). Deep enough that no single hit kills it here; trackRemoteDamage() measures the drop, forwards it and tops the pool back up at once, so the reproduction only ever dies when the peer's own player does (via the snapshot's dead flag)
 constexpr int kDamageEventCap = 100;        // PvP (0.3.0): most damage one hit may forward to the peer. SET_PED_SUFFERS_CRITICAL_HITS does not exist in this build's natives.h (no CRITICAL native at all), so this cap is what stops a citizen model's critical-hit maths from one-shotting the peer through a single lucky hit
+constexpr float kHitboxForwardOffsetM = 0.35f;  // hitbox proxy (0.5.1): the hitbox is placed this far in front of the visual ped, towards the local player (the side shots and swings come from), so the aim raycast meets the damageable citizen body before the untargetable protagonist model behind it. The 0.3.0 attach put it on the visual's exact coordinates, and in the field the ray hit the visual first and the peer could not be shot at all
 constexpr double kGroupRecheckSec = 1.0;    // PvP: how often the remote ped's relationship groups are re-read against the neutral target (0.1.7 group upkeep)
 constexpr double kGroupLogRepeatSec = 10.0; // PvP: while the same group drift persists, its log line repeats at most this often
 
@@ -139,7 +156,7 @@ struct Settings {
     bool pvpMode = true;  // players can fight and damage each other (online.ini pvp_mode); ON by default
     bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
     bool velocityAssist = true;  // Animated mode: SET_ENTITY_VELOCITY helps the walk task track the target (online.ini velocity_assist); ON by default, OFF reproduces 0.2.0 exactly
-    bool hitboxProxy = true;  // PvP (0.3.0): an invisible citizen-model ped attached to the remote ped carries its damage, so a protagonist-model visual can be fought (online.ini hitbox_proxy); ON by default, and takes priority over Force Generic Ped Model
+    bool hitboxProxy = true;  // PvP (0.3.0): an invisible citizen-model ped placed in front of the remote ped carries its damage, so a protagonist-model visual can be fought (online.ini hitbox_proxy); ON by default, and takes priority over Force Generic Ped Model
     bool syncTraffic = false;  // nearby traffic (0.4.0): the client reproduces the host's ambient vehicles and suppresses its own traffic (online.ini sync_traffic); OFF by default. The host sends the lists only while this is on on the host side too
 };
 Settings g_cfg;
@@ -280,15 +297,20 @@ double g_lastTrafficAt = 0;           // client: arrival time of the newest list
 uint32_t g_lastTrafficSeq = 0;
 uint32_t g_trafficGen = 0;            // bumped when all replicas are cleared: spawn jobs of the old generation delete what they made instead of adopting it
 void clearTrafficReplicas();          // defined in the traffic section below
-// Hitbox proxy (0.3.0): an invisible citizen-model ped attached to g_remote,
-// carrying the damage the visual's own model will not take (protagonist models
-// cannot be targeted - the 0.1.7-0.2.0 field tests). Exists only while the peer
-// is on foot; see updateHitboxProxy() / spawnHitbox().
+// Hitbox proxy (0.3.0): an invisible citizen-model ped standing in for
+// g_remote, carrying the damage the visual's own model will not take
+// (protagonist models cannot be targeted - the 0.1.7-0.2.0 field tests).
+// Exists only while the peer is on foot; see updateHitboxProxy() /
+// spawnHitbox(). Since 0.5.1 it is not attached: placeHitbox() puts it every
+// frame kHitboxForwardOffsetM in front of the visual, towards the local
+// player (see the constant).
 Ped g_hitbox;
 uint64_t g_hitboxModel = 0;    // citizen model key g_hitbox was built from
 bool g_hitboxSpawnBusy = false;
 double g_hitboxNextTryAt = 0;  // a spawn attempt (failed or not) is retried at most every few seconds
 int g_hitboxLastHp = -1;       // HP of the hitbox as last tracked (buffer mode); -1 = not tracking
+float g_hitboxDirX = 0, g_hitboxDirY = 0;  // 0.5.1: last valid placement direction (visual -> local player, unit XY); kept while the two stand on the same spot, where no direction can be computed
+bool g_hitboxDirValid = false;
 // Passenger sync (0.2.0). Driver side: the peer is riding in *my* vehicle and the
 // reproduced ped is seated in it (g_remoteRideSeat is the seat it sits in).
 bool g_remoteRidingMine = false;
@@ -305,6 +327,8 @@ uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
 double g_lastTaskAt = 0;       // last Animated-mode walk task issue time (0 = none issued)
 float g_lastTaskX = 0, g_lastTaskY = 0;
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
+double g_peerSlowSince = 0;    // full stop (0.5.1): when the peer's speed was first seen below kStopSpeedMps in the current slow streak (0 = the peer is moving)
+bool g_fullStop = false;       // full stop (0.5.1): the peer has been slow for kFullStopHoldSec and the ped was settled once; nothing is issued until the peer moves again
 bool g_directCleared = false;  // Direct Lerp mode: tasks were cleared once on entering the mode
 uint64_t g_remoteBuiltForKey = 0;   // peer model key the current g_remote answers for (g_remoteModel is the model actually used; they differ when the fallback model was used)
 uint64_t g_failedModelKey = 0;      // peer model key known not to load here: spawn attempts go straight to the fallback model until the peer's key changes
@@ -532,8 +556,10 @@ void maintainPvpGroups(double now) {
 //                 peer and tops the pool straight back up; the reproduction
 //                 dies only when the peer's own player dies;
 //   proxy mode  - the visual ped is scenery (invincible setup) and an invisible
-//                 citizen-model ped attached to it - the hitbox - carries the
-//                 damage in buffer mode instead. This is for models that cannot
+//                 citizen-model ped standing in front of it - the hitbox -
+//                 carries the damage in buffer mode instead (0.3.0 attached
+//                 it to the visual; 0.5.1 places it per frame instead, see
+//                 placeHitbox()). This is for models that cannot
 //                 be targeted at all (the protagonist models of the field
 //                 tests): the peer keeps their own look, the fight happens
 //                 against the citizen body hidden inside it.
@@ -577,7 +603,11 @@ void deleteHitbox() {
     g_hitbox = Ped{};
     g_hitboxModel = 0;
     g_hitboxLastHp = -1;
+    g_hitboxDirValid = false;
     if (!game::exists(p)) return;
+    // The hitbox is no longer attached (0.5.1), but the detach stays: it is a
+    // no-op on an unattached ped and makes sure nothing this build - or an
+    // older one in a mixed session - left pinned is deleted while attached.
     ENTITY::DETACH_ENTITY(p, TRUE, TRUE);
     jobs::post("Online: removing hitbox proxy", [p]() mutable {
         Ped x = p;
@@ -586,7 +616,8 @@ void deleteHitbox() {
     applyVisualDamageMode();
 }
 
-// Set up a freshly created hitbox ped and pin it to the visual ped.
+// Set up a freshly created hitbox ped (its per-frame placement in front of
+// the visual is placeHitbox()'s business, not the spawn setup's).
 void setupHitboxPed(Ped p, Ped visual) {
     const engine::Handle h = toHandle(p);
     engine::entity::keep(h);
@@ -625,13 +656,15 @@ void setupHitboxPed(Ped p, Ped visual) {
         ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(p, me, TRUE);
         ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(me, p, TRUE);
     }
-    // Attach: there is no ATTACH_ENTITY_TO_ENTITY call anywhere in this
-    // repository to copy an argument pattern from, so this is the simplest
-    // form the SDK declares - bone 0, zero offset, zero rotation, every flag
-    // off. If the field test shows the hitbox lagging or offset, this call is
-    // the one to revisit (with evidence, not a guessed pattern).
-    ENTITY::ATTACH_ENTITY_TO_ENTITY(p, visual, 0, game::vec(0.f, 0.f, 0.f),
-                                    game::vec(0.f, 0.f, 0.f), FALSE, FALSE, FALSE, FALSE, 0);
+    // No attach (0.5.1): 0.3.0 attached the hitbox to the visual with
+    // ATTACH_ENTITY_TO_ENTITY (the simplest form the SDK declares - bone 0,
+    // zero offset - there being no call anywhere in this repository to copy
+    // an argument pattern from). The field test showed the cost of the zero
+    // offset: hitbox and visual occupied the same coordinates, so the aim
+    // raycast met the untargetable protagonist model first and the peer
+    // still could not be shot. The hitbox is now placed by placeHitbox()
+    // every frame instead, kHitboxForwardOffsetM in front of the visual
+    // towards the local player; nothing here pins it any more.
 }
 
 // Spawn the hitbox proxy on the current visual ped (worker fiber: model load +
@@ -682,11 +715,56 @@ void spawnHitbox(double now) {
         g_hitboxModel = key;
         g_hitboxLastHp = -1;  // fresh ped: HP tracking starts from its buffer pool
         applyVisualDamageMode();  // the visual is scenery from here on
-        util::log("online: hitbox proxy spawned (model 0x%016llX, attached to the remote ped)",
+        util::log("online: hitbox proxy spawned (model 0x%016llX, placed in front of the remote ped)",
                   (unsigned long long)key);
     })) {
         g_hitboxSpawnBusy = false;  // job queue full: try again next tick
     }
+}
+
+// Place the hitbox for this frame (0.5.1): in front of the visual ped,
+// towards the local player - the side every shot and swing at the peer comes
+// from on this machine - so the aim raycast and the bullets meet the
+// damageable citizen body before the untargetable protagonist model behind
+// it. The 0.3.0 attach put the hitbox on the visual's exact coordinates and
+// the ray hit the visual first (field report: lock-on tracked, but the peer
+// could not be shot). The visual's own collision is deliberately left ON:
+// whether SET_ENTITY_COLLISION(visual, FALSE) would drop the visual through
+// the ground or freeze its gait cannot be decided from code, so the offset
+// alone carries this fix (the collision variant stays a field question).
+// The offset direction is recomputed from the two positions every frame;
+// while the local player stands (nearly) on the visual's spot no direction
+// exists, so the last valid one is kept - and before the first one, the
+// hitbox simply sits on the visual, as in 0.3.0, for that frame. Z is the
+// visual's own: the hitbox shares its ground. The velocity is zeroed every
+// frame (the Direct Lerp pattern) so gravity or a knock cannot accumulate
+// between placements and drag the hitbox off the visual; the hitbox needs no
+// gait of its own, so writing its position every frame costs nothing - the
+// 0.1.9/0.1.10 lesson against per-frame placement was about the *visual's*
+// walk cycle, which is never written here.
+void placeHitbox() {
+    if (!game::exists(g_hitbox) || !game::exists(g_remote)) return;
+    const Vector3 vp = game::coords(g_remote);
+    Ped me = game::me();
+    if (game::exists(me)) {
+        const Vector3 mp = game::coords(me);
+        const float dx = mp.x - vp.x, dy = mp.y - vp.y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        if (d > 0.05f) {
+            g_hitboxDirX = dx / d;
+            g_hitboxDirY = dy / d;
+            g_hitboxDirValid = true;
+        }
+    }
+    float ox = 0.f, oy = 0.f;
+    if (g_hitboxDirValid) {
+        ox = g_hitboxDirX * kHitboxForwardOffsetM;
+        oy = g_hitboxDirY * kHitboxForwardOffsetM;
+    }
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_hitbox, game::vec(vp.x + ox, vp.y + oy, vp.z),
+                                        FALSE, FALSE, FALSE, -1.0f);
+    ENTITY::SET_ENTITY_VELOCITY(g_hitbox, game::vec(0.f, 0.f, 0.f));
+    engine::entity::setHeading(toHandle(g_hitbox), game::heading(g_remote));
 }
 
 // Keep the hitbox proxy in step with the session, once per tick after
@@ -710,7 +788,9 @@ void updateHitboxProxy(double now) {
         if (PED::IS_PED_DEAD_OR_DYING(g_hitbox, FALSE)) {
             util::log("online: hitbox proxy died despite its buffer; respawning it");
             deleteHitbox();  // respawned below on a later tick
+            return;
         }
+        placeHitbox();  // 0.5.1: per-frame placement in front of the visual
         return;
     }
     if (!g_genericModelKey) return;  // visual-only until a citizen model is acquired
@@ -743,7 +823,7 @@ void setupRemotePed(Ped p) {
     ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
     // Damage setup (0.3.0, see the damage-setup section above): invincible, HP
     // buffer, or - when the hitbox proxy is wanted and a citizen key is already
-    // acquired, so the hitbox is about to be attached - scenery, with the
+    // acquired, so the hitbox is about to be placed - scenery, with the
     // hitbox carrying the damage instead.
     applyDamageSetup(p, hitboxProxyWanted() && g_genericModelKey != 0);
     engine::ped::clearTasks(h, false);
@@ -757,7 +837,7 @@ void removeBlip() {
 
 void deleteRemoteEntities(bool keepBlip = false) {
     if (!keepBlip) removeBlip();
-    deleteHitbox();  // the hitbox is attached to the visual: it goes with it (0.3.0)
+    deleteHitbox();  // the hitbox belongs to the visual: it goes with it (0.3.0)
     clearTrafficReplicas();  // traffic replicas belong to the session too (0.4.0)
     Ped p = g_remote;
     Vehicle v = g_remoteVeh;
@@ -781,6 +861,8 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_localEnterSeat = -2;
     g_remoteWeapon = 0;
     g_remoteStopped = false;
+    g_peerSlowSince = 0;
+    g_fullStop = false;
     g_directCleared = false;
     g_lastTaskAt = 0;
     g_remoteLastHp = -1;
@@ -805,7 +887,7 @@ void deleteRemoteEntities(bool keepBlip = false) {
 // lost (fell out of the world): the lifecycle respawns it right after. The delete job is
 // queued before the spawn job, and jobs run FIFO on the worker fiber.
 void deleteRemotePedOnly() {
-    deleteHitbox();  // attached to the ped being dropped: it goes with it (0.3.0)
+    deleteHitbox();  // belongs to the ped being dropped: it goes with it (0.3.0)
     Ped p = g_remote;
     g_remote = Ped{};
     g_remoteModel = 0;
@@ -818,6 +900,8 @@ void deleteRemotePedOnly() {
     g_remoteRideSeat = -2;
     g_remoteWeapon = 0;
     g_remoteStopped = false;
+    g_peerSlowSince = 0;
+    g_fullStop = false;
     g_directCleared = false;
     g_lastTaskAt = 0;
     g_remoteLastHp = -1;
@@ -1107,6 +1191,10 @@ void resetSessionState() {
     // Walk-task issue state (the X/Y half was not reset by deleteRemoteEntities).
     g_lastTaskX = 0;
     g_lastTaskY = 0;
+    // Full-stop state (0.5.1): a new session's first slow sample starts a
+    // fresh streak, and no ped is born settled.
+    g_peerSlowSince = 0;
+    g_fullStop = false;
     // PvP playback / attribution timers.
     g_attackUntil = 0;
     g_lastShotFxAt = 0;
@@ -2120,6 +2208,8 @@ void applyRemote(double now) {
             }
             g_remoteInVeh = true;
             g_remoteStopped = false;
+            g_peerSlowSince = 0;  // the full stop is an on-foot state (0.5.1)
+            g_fullStop = false;
             g_syncState = SyncState::Vehicle;
             // Dead reckoning: target = newest vehPos + vel * (time since it was taken),
             // clamped; then snap or place directly (vehicles get no go-to task). A peer
@@ -2229,6 +2319,8 @@ void applyRemote(double now) {
             g_directCleared = true;
         }
         g_remoteStopped = false;
+        g_peerSlowSince = 0;  // the full stop is an Animated-mode state (0.5.1)
+        g_fullStop = false;
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
                                             FALSE, FALSE, FALSE, -1.0f);
         // Zero the velocity every frame: the placement above is authoritative, and any
@@ -2274,36 +2366,99 @@ void applyRemote(double now) {
         }
         g_lastTaskAt = 0;
         g_remoteStopped = false;
+        g_peerSlowSince = 0;  // a snap is a desync, not a stop: the full-stop streak restarts (0.5.1)
+        g_fullStop = false;
         g_syncState = SyncState::Snap;
         return;
     }
     ENTITY::SET_ENTITY_ROTATION(g_remote, game::vec(cur.rot[0], cur.rot[1], cur.rot[2]), 2, TRUE);
-    // Difference (2): the stop control. 0.1.0 put a timed standStill task here
-    // when the peer's move state was idle; that left the go-to task alive, so a
-    // stopped peer's character kept shuffling. Now: the peer is (nearly) not
-    // moving AND the ped is already close - clear the tasks exactly once on
-    // entering the stop, then only keep the heading aligned. While the peer is
-    // moving, nothing here clears tasks or forces the heading.
-    if (peerSpeed < kStopSpeedMps && errH < kStopDeadzoneM) {
-        if (!g_remoteStopped) {
-            engine::ped::clearTasks(h, false);
-            // Velocity Assist (0.2.1): entering the stop also zeroes the ped's
-            // velocity once, alongside the one-time task clear above, so assist
-            // momentum cannot keep a stopped peer sliding.
-            if (g_cfg.velocityAssist)
-                ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(0.f, 0.f, 0.f));
-            g_remoteStopped = true;
+    // Difference (2), unified into the full stop in 0.5.1. 0.1.0 put a timed
+    // standStill task here when the peer's move state was idle; that left the
+    // go-to task alive, so a stopped peer's character kept shuffling. 0.1.8
+    // replaced it with an instantaneous deadzone: the first frame the peer
+    // looked stopped and close, the tasks were cleared once and only the
+    // heading followed. The 0.5.0 field test showed its two holes: a peer who
+    // stopped while the ped was still mid-stride (or slightly further than
+    // the deadzone) kept the walk cycle going, and the last bit of resting
+    // error was never closed, so the reproduction stood a little off where
+    // the peer stood. Now the whole stop is one timed mechanism:
+    //   - the peer's speed staying below kStopSpeedMps starts a streak;
+    //   - inside the streak's grace period (kFullStopHoldSec), the old
+    //     deadzone still applies when the ped is already close (one task
+    //     clear, heading only), and a ped still further out keeps walking
+    //     the last stretch off on the task path below;
+    //   - when the streak reaches kFullStopHoldSec, the full stop engages
+    //     exactly once: tasks cleared, velocity zeroed, and - if a real
+    //     error (kFullStopSettleErrM) is left - one settle placement onto
+    //     the target, logged separately from the 5 m hard snap above;
+    //   - while the full stop lasts, no walk task and no Velocity Assist is
+    //     issued at all; only the heading follows. The peer moving again
+    //     (speed back at/above kStopSpeedMps) ends it and the streak.
+    if (peerSpeed < kStopSpeedMps) {
+        if (g_peerSlowSince <= 0) g_peerSlowSince = now;
+        if (!g_fullStop && now - g_peerSlowSince >= kFullStopHoldSec) {
+            // One task clear per stop, shared with the grace-period deadzone
+            // below: if that already cleared (the ped was close all along),
+            // this entry does not clear again; if the ped walked the last
+            // stretch in, this is the stop's one clear.
+            if (!g_remoteStopped) engine::ped::clearTasks(h, false);
+            // Zeroed unconditionally (the 0.1.8 deadzone did it only with
+            // Velocity Assist on): a stopped ped must have no momentum left,
+            // whatever produced it.
+            ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(0.f, 0.f, 0.f));
+            if (err >= kFullStopSettleErrM) {
+                // NO_OFFSET, like the snap: this is the one placement the
+                // stop is allowed, and its log line is deliberately distinct
+                // from the hard snap's, so a field report can tell a settle
+                // from a warp.
+                ENTITY::SET_ENTITY_COORDS_NO_OFFSET(g_remote, game::vec(cur.pos[0], cur.pos[1], cur.pos[2]),
+                                                    FALSE, FALSE, FALSE, -1.0f);
+                engine::entity::setHeading(h, cur.heading);
+                util::log("online: full stop settle: err %.2f m", err);
+            }
+            g_fullStop = true;
+            g_remoteStopped = true;  // the entry above did this stop's one task clear
         }
-        smoothHeading(h, g_remote, cur.heading);
-        g_syncState = SyncState::Idle;
-        return;
+        if (g_fullStop) {
+            smoothHeading(h, g_remote, cur.heading);
+            g_syncState = SyncState::Idle;
+            return;
+        }
+        if (errH < kStopDeadzoneM) {
+            // Grace period and already close: the pre-0.5.1 deadzone - clear
+            // the tasks once, then only keep the heading aligned, so the ped
+            // does not shuffle around its own position while the full-stop
+            // timer runs down.
+            if (!g_remoteStopped) {
+                engine::ped::clearTasks(h, false);
+                // Velocity Assist (0.2.1): entering the stop also zeroes the
+                // ped's velocity once, alongside the one-time task clear
+                // above, so assist momentum cannot keep a stopped peer
+                // sliding. (The full stop above zeroes it unconditionally.)
+                if (g_cfg.velocityAssist)
+                    ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(0.f, 0.f, 0.f));
+                g_remoteStopped = true;
+            }
+            smoothHeading(h, g_remote, cur.heading);
+            g_syncState = SyncState::Idle;
+            return;
+        }
+        // Grace period but still out of deadzone range: fall through to the
+        // task path below and let the ped walk the remaining distance; the
+        // full stop (with its settle) engages when the streak matures.
+    } else {
+        g_peerSlowSince = 0;
+        g_fullStop = false;
     }
     g_remoteStopped = false;
     // Near: let the game walk/run there so the animation and footwork are its own.
-    // Below the 5 m hard snap the position is never written directly: 0.1.9's
-    // per-frame soft-lerp placement did exactly that and the game answered by
-    // dropping the walk cycle, so the ped slid around standing upright again
-    // (removed in 0.1.10). Catching up is left entirely to the task below.
+    // Below the 5 m hard snap the position is never written directly while the
+    // peer is moving: 0.1.9's per-frame soft-lerp placement did exactly that
+    // and the game answered by dropping the walk cycle, so the ped slid around
+    // standing upright again (removed in 0.1.10). (The one exception is the
+    // full stop's settle above: a single placement at the moment the peer is
+    // judged fully stopped, when there is no walk cycle left to protect.)
+    // Catching up is left entirely to the task below.
     // The task call and its reissue rule are 0.1.0's (and the same call coop.cpp
     // issues for its second player); 0.1.9 changed only what it aims at and how
     // fast: the target is led ahead of the interpolated position along the
@@ -2363,15 +2518,21 @@ void applyRemote(double now) {
     // body keep up with where the task is taking it, without ever writing the
     // position itself (the 0.1.9/0.1.10 lesson: per-frame placement kills the
     // walk cycle). With the toggle off, nothing here runs and the movement is
-    // exactly 0.2.0's.
+    // exactly 0.2.0's. 0.5.1 retuned the correction (gentler gain and cap, see
+    // the constants) and added the kVelAssistDeadbandM deadband: inside it the
+    // velocity is the peer's own, uncorrected, so the ped tracks without the
+    // correction hunting around the target and overshooting.
     if (g_cfg.velocityAssist && peerSpeed >= kStopSpeedMps) {
-        float cx = (cur.pos[0] - myPos[0]) * kVelAssistGain;
-        float cy = (cur.pos[1] - myPos[1]) * kVelAssistGain;
-        const float cl = std::sqrt(cx * cx + cy * cy);
-        if (cl > kVelAssistMaxCorrMps) {
-            const float s = kVelAssistMaxCorrMps / cl;
-            cx *= s;
-            cy *= s;
+        float cx = 0.f, cy = 0.f;
+        if (errH >= kVelAssistDeadbandM) {
+            cx = (cur.pos[0] - myPos[0]) * kVelAssistGain;
+            cy = (cur.pos[1] - myPos[1]) * kVelAssistGain;
+            const float cl = std::sqrt(cx * cx + cy * cy);
+            if (cl > kVelAssistMaxCorrMps) {
+                const float s = kVelAssistMaxCorrMps / cl;
+                cx *= s;
+                cy *= s;
+            }
         }
         ENTITY::SET_ENTITY_VELOCITY(g_remote,
                                     game::vec(cur.vel[0] + cx, cur.vel[1] + cy, cur.vel[2]));
@@ -2766,7 +2927,7 @@ int buildMenu() {
                 fb = util::fmt(" (generic model 0x%016llX)", (unsigned long long)g_remoteModel);
             std::string hb;
             if (game::exists(g_hitbox))
-                hb = util::fmt(" | hitbox attached (model 0x%016llX)", (unsigned long long)g_hitboxModel);
+                hb = util::fmt(" | hitbox placed (model 0x%016llX)", (unsigned long long)g_hitboxModel);
             else if (g_cfg.hitboxProxy && g_cfg.pvpMode)
                 hb = " | hitbox not spawned";
             else
@@ -2799,10 +2960,10 @@ int buildMenu() {
             // sure the new mode is what the game actually runs.
             if (game::exists(g_remote)) deleteRemotePedOnly();
         })
-        .toggle("Hitbox Proxy", &g_cfg.hitboxProxy, "On (default): the other player's character keeps their own model for looks, movement and vehicles, but the damage is carried by a second, invisible ped - an ordinary citizen model, made transparent with alpha 0 and attached to their character - because some models (the protagonists) cannot be targeted or damaged directly. You aim and fight at the invisible citizen body; the damage you deal to it is what gets sent to the other player. The invisible ped exists only while they are on foot. While this is on it takes priority over Force Generic Ped Model below: their character is NOT rebuilt from the citizen model. Saved as hitbox_proxy in online.ini.", [] {
+        .toggle("Hitbox Proxy", &g_cfg.hitboxProxy, "On (default): the other player's character keeps their own model for looks, movement and vehicles, but the damage is carried by a second, invisible ped - an ordinary citizen model, made transparent with alpha 0 and placed just in front of their character, towards you - because some models (the protagonists) cannot be targeted or damaged directly. You aim and fight at the invisible citizen body; the damage you deal to it is what gets sent to the other player. The invisible ped exists only while they are on foot. While this is on it takes priority over Force Generic Ped Model below: their character is NOT rebuilt from the citizen model. Saved as hitbox_proxy in online.ini.", [] {
             saveCfg();
             if (!g_cfg.hitboxProxy) deleteHitbox();  // the visual takes its damage back (buffer mode)
-            // Turning it on needs no action here: the next tick attaches the hitbox.
+            // Turning it on needs no action here: the next tick spawns and places the hitbox.
         })
         .toggle("Force Generic Ped Model", &g_cfg.forceGenericModel, "Test aid for the PvP target-lock problem: build the other player's character from an ordinary citizen model picked up from a nearby NPC, instead of the model they actually use. If they become targetable with this on, the lock belongs to their model (e.g. a protagonist model like Jason/Lucia); if nothing changes, the lock is not about the model. Changing this rebuilds the other player's character. Off by default. Has no effect while Hitbox Proxy (above) is on - the proxy takes priority.", [] {
             saveCfg();
