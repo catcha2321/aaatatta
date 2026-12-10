@@ -7,12 +7,14 @@
 // this file only exchanges plain netproto structs with it.
 //
 // Deliberately NOT done in the MVP (Phase 1 report, sections 3.2 / 5.1): the local co-op
-// (coop.cpp) is not ticked and not linked from the menu, NPC and traffic sync, mission
-// sync. (Attack motion and PvP damage sync were added in 0.1.5 - see the PvP section
+// (coop.cpp) is not ticked and not linked from the menu, NPC sync, mission sync.
+// (Attack motion and PvP damage sync were added in 0.1.5 - see the PvP section
 // below. Riding in the other player's vehicle as a passenger was added in 0.2.0 - see
 // the passenger-sync sections below. The PvP damage path was rebuilt in 0.3.0: a deep
 // HP buffer instead of one-shot deaths, plus the optional invisible hitbox proxy -
-// see the damage-setup and hitbox sections below.)
+// see the damage-setup and hitbox sections below. Vehicle damage/explosion sync
+// and the host-authoritative nearby-traffic sync were added in 0.4.0 - see the
+// vehicle damage and traffic sections below; ambient *peds* stay unsynced.)
 #include "kerosene.h"
 #include "net.h"
 
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace online {
 namespace {
@@ -84,6 +87,13 @@ constexpr float kVelAssistMaxCorrMps = 3.0f; // 0.2.1: cap on the correction par
 constexpr float kVehSnapDistanceM = 5.0f;   // vehicle: error above this -> snap
 constexpr int kVehEngineApplyThreshold = 50;  // vehicle damage sync (0.4.0): a reproduced vehicle's engine health is re-applied only when the received value drifts from the applied one by more than this - never overwritten per frame
 constexpr float kTyreBurstStrength = 1000.f;  // vehicle damage sync (0.4.0): the strength argument of SET_VEHICLE_TYRE_BURST. The SDK declares the parameter but documents no scale for it; 1000 is the full-burst value this passes (a field check is still owed - if a burst does not take in game, this argument is the first suspect)
+constexpr float kTrafficRadiusM = 100.0f;     // traffic sync (0.4.0): the host lists ambient vehicles within this radius of itself
+constexpr double kTrafficSendSec = 0.15;      // traffic sync (0.4.0): host list cadence (~7 Hz, inside the designed 5-10 Hz band)
+constexpr float kTrafficHostRangeM = 150.0f;  // traffic sync (0.4.0): the host sends lists only while the peer is within this distance; the client drops its replicas past the same range
+constexpr float kTrafficResumeRangeM = 100.0f;  // traffic sync (0.4.0): the client (re)activates reproduction only when the peer is back within this - hysteresis against flapping at the 150 m cut-off
+constexpr double kTrafficListFreshSec = 2.0;  // traffic sync (0.4.0): no list for this long -> reproduction off (this is also how the host's own 150 m cut-off shows up on the client)
+constexpr double kTrafficSlotGraceSec = 1.0;  // traffic sync (0.4.0): a slot missing from the lists for this long loses its replica (one dropped packet must not delete a car)
+constexpr int kTrafficEnumerateMax = 24;      // traffic sync (0.4.0): the host enumerates more vehicles than the 10 it sends, so its exclusions (its own car, the peer's car) cannot starve the list
 constexpr double kRideEnterTimeoutSec = 10.0;  // passenger sync: a redirected TASK_ENTER_VEHICLE gets this long (its own timeout) before the direct-placement fallback
 constexpr double kRideEnterLostSec = 0.75;     // passenger sync: the game reporting "not entering" for this long cancels a redirected enter (the player walked away)
 constexpr double kDeadReckonMaxSec = 0.250; // max extrapolation past the last snapshot (foot and vehicle)
@@ -125,6 +135,7 @@ struct Settings {
     bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
     bool velocityAssist = true;  // Animated mode: SET_ENTITY_VELOCITY helps the walk task track the target (online.ini velocity_assist); ON by default, OFF reproduces 0.2.0 exactly
     bool hitboxProxy = true;  // PvP (0.3.0): an invisible citizen-model ped attached to the remote ped carries its damage, so a protagonist-model visual can be fought (online.ini hitbox_proxy); ON by default, and takes priority over Force Generic Ped Model
+    bool syncTraffic = false;  // nearby traffic (0.4.0): the client reproduces the host's ambient vehicles and suppresses its own traffic (online.ini sync_traffic); OFF by default. The host sends the lists only while this is on on the host side too
 };
 Settings g_cfg;
 bool g_cfgLoaded = false;
@@ -147,6 +158,7 @@ void loadCfg() {
         g_cfg.forceGenericModel = ini.geti("force_generic_model", 0) != 0;
         g_cfg.velocityAssist = ini.geti("velocity_assist", 1) != 0;
         g_cfg.hitboxProxy = ini.geti("hitbox_proxy", 1) != 0;
+        g_cfg.syncTraffic = ini.geti("sync_traffic", 0) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
     g_cfg.name = g_cfg.name.substr(0, 24);
@@ -171,6 +183,7 @@ void saveCfg() {
     ini.seti("force_generic_model", g_cfg.forceGenericModel ? 1 : 0);
     ini.seti("velocity_assist", g_cfg.velocityAssist ? 1 : 0);
     ini.seti("hitbox_proxy", g_cfg.hitboxProxy ? 1 : 0);
+    ini.seti("sync_traffic", g_cfg.syncTraffic ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
 
@@ -227,6 +240,41 @@ bool g_myVehExploded = false;      // ... or to my vehicle for the current ride
 // peer's reproduction) and whether its death was already reported to the peer.
 Vehicle g_myLastVehicle;
 bool g_myVehExplodeSent = false;
+
+// Nearby traffic sync (0.4.0, see the traffic section below). Host side: the
+// ambient vehicles around the host, each pinned to a stable wire slot, with
+// the previous position the wire velocity is derived from.
+struct HostTrafficSlot {
+    Vehicle veh;
+    int slot = -1;
+    Vector3 prevPos{};
+    double prevAt = 0;
+    float vel[3] = {};
+};
+std::vector<HostTrafficSlot> g_hostTraffic;
+double g_lastTrafficSentAt = 0;
+// Client side: one reproduction per wire slot, with the two newest samples
+// for interpolation (the same discipline as the player snapshot, simplified).
+struct TrafficReplica {
+    Vehicle veh;
+    uint64_t model = 0;
+    bool spawnBusy = false;
+    float p0[3] = {}; double t0 = 0;  // older sample: position + arrival time
+    float p1[3] = {}; double t1 = 0;  // newest sample
+    float vel[3] = {};
+    float heading = 0;
+    double lastSeenAt = 0;            // last list that contained this slot
+    bool present = false;             // in the newest list
+    int engine = 0;
+    uint8_t tyre = 0, window = 0;
+    VehStateApplied state;            // damage state applied to this replica
+};
+TrafficReplica g_trafficReplicas[netproto::kMaxTrafficVehicles];
+bool g_trafficActive = false;         // client: replicas shown + own traffic suppressed
+double g_lastTrafficAt = 0;           // client: arrival time of the newest list
+uint32_t g_lastTrafficSeq = 0;
+uint32_t g_trafficGen = 0;            // bumped when all replicas are cleared: spawn jobs of the old generation delete what they made instead of adopting it
+void clearTrafficReplicas();          // defined in the traffic section below
 // Hitbox proxy (0.3.0): an invisible citizen-model ped attached to g_remote,
 // carrying the damage the visual's own model will not take (protagonist models
 // cannot be targeted - the 0.1.7-0.2.0 field tests). Exists only while the peer
@@ -705,6 +753,7 @@ void removeBlip() {
 void deleteRemoteEntities(bool keepBlip = false) {
     if (!keepBlip) removeBlip();
     deleteHitbox();  // the hitbox is attached to the visual: it goes with it (0.3.0)
+    clearTrafficReplicas();  // traffic replicas belong to the session too (0.4.0)
     Ped p = g_remote;
     Vehicle v = g_remoteVeh;
     g_remote = Ped{};
@@ -1087,6 +1136,13 @@ void resetSessionState() {
     g_myVehState.reset();
     g_remoteVehExploded = false;
     g_myVehExploded = false;
+    // Traffic sync (0.4.0): the host's slot table and the client's list
+    // bookkeeping start over with the session (the replicas themselves are
+    // deleteRemoteEntities' business, like the other reproduced entities).
+    g_hostTraffic.clear();
+    g_lastTrafficSentAt = 0;
+    g_lastTrafficAt = 0;
+    g_lastTrafficSeq = 0;
 }
 
 void disconnect(bool notifyPeer, const char* why) {
@@ -1277,6 +1333,306 @@ void watchLocalVehicleExplosion() {
         net::sendEvent(netproto::EventKind::VehicleExploded, 0, 0);
         util::log("online: my vehicle died; told the peer to explode their copy of it");
     }
+}
+
+// ---- nearby traffic sync (0.4.0) ----------------------------------------------------------------
+// Host-authoritative ambient *vehicle* sync (peds are out of scope). The host
+// lists the ambient vehicles around itself - at most kMaxTrafficVehicles
+// within kTrafficRadiusM - about 7 times a second in a dedicated TRAFFIC
+// message; the client, with Sync Nearby Traffic on, suppresses its own
+// ambient traffic (SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0) every frame
+// while active) and reproduces the host's list instead, so both players see
+// the same cars in the same places instead of a car "suddenly appearing" when
+// the other player drives into view. It runs only while the two players are
+// within kTrafficHostRangeM of each other; past that the client deletes its
+// replicas, stops suppressing, and its own traffic returns (and the host
+// stops sending, which the client also notices as stale lists). Reproduction
+// is a simplified version of the player-vehicle path: interpolate the two
+// newest samples, extrapolate briefly, snap past kVehSnapDistanceM, nudge by
+// velocity below it. Strict collision/AI fidelity is out of scope - the
+// replicas only have to *look* like the host's traffic. Slot ids live in
+// their own namespace (the TRAFFIC message), so they can never collide with
+// the peer's own vehicle (g_remoteVeh), which is excluded from the list.
+void deleteTrafficReplica(int slot) {
+    TrafficReplica& r = g_trafficReplicas[slot];
+    Vehicle v = r.veh;
+    r.veh = Vehicle{};
+    r.model = 0;
+    r.state.reset();
+    r.t0 = r.t1 = 0;
+    r.lastSeenAt = 0;
+    r.present = false;
+    if (game::exists(v)) {
+        jobs::post("Online: removing traffic vehicle", [v]() mutable {
+            Vehicle x = v;
+            game::deleteEntity(x);
+        });
+    }
+}
+
+void clearTrafficReplicas() {
+    ++g_trafficGen;  // spawn jobs still in flight belong to the old generation
+    for (int slot = 0; slot < netproto::kMaxTrafficVehicles; ++slot) deleteTrafficReplica(slot);
+    g_trafficActive = false;
+}
+
+// Spawn one traffic replica (worker fiber: model load + create must wait for
+// the game, exactly like spawnRemoteVehicle).
+void spawnTrafficReplica(int slot, const netproto::TrafficVehicle& e) {
+    TrafficReplica& r = g_trafficReplicas[slot];
+    r.spawnBusy = true;
+    const uint64_t key = e.modelKey;
+    const Vector3 pos = game::vec(e.pos[0], e.pos[1], e.pos[2]);
+    const float heading = e.heading;
+    const uint32_t gen = g_trafficGen;
+    if (!jobs::post("Online: traffic vehicle", [slot, key, pos, heading, gen]() mutable {
+        TrafficReplica& rr = g_trafficReplicas[slot];
+        rr.spawnBusy = false;
+        if (!game::loadModel(key, kModelLoadTimeoutMs) || !game::modelIsVehicle(key)) {
+            game::releaseModel(key);
+            util::log("online: traffic sync: model 0x%016llX is not a vehicle this build can make",
+                      (unsigned long long)key);
+            return;
+        }
+        Vehicle v;
+        const bool ok = game::createVehicle(key, pos, heading, &v);
+        game::releaseModel(key);
+        if (!ok || !game::exists(v)) return;
+        if (gen != g_trafficGen || rr.lastSeenAt <= 0) {
+            // The session (or the sync) ended, or the slot was dropped from
+            // the host's list, while this job ran: the replica belongs to a
+            // state nobody tracks any more, so drop it instead of adopting it.
+            game::deleteEntity(v);
+            return;
+        }
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
+        rr.veh = v;
+        rr.model = key;
+        rr.state.reset();
+    })) {
+        r.spawnBusy = false;  // job queue full: the next list retries
+    }
+}
+
+// Take one received list into the replica table (client, script fiber).
+void ingestTrafficList(const netproto::Traffic& t, double now) {
+    for (auto& r : g_trafficReplicas) r.present = false;
+    const int count = std::min<int>(int(t.count), netproto::kMaxTrafficVehicles);
+    for (int i = 0; i < count; ++i) {
+        const netproto::TrafficVehicle& e = t.vehicles[i];
+        if (e.slot >= netproto::kMaxTrafficVehicles || !e.modelKey) continue;
+        TrafficReplica& r = g_trafficReplicas[e.slot];
+        // The host freed and reused this slot for a different car: drop the
+        // old replica first, so the samples below seed a fresh pair for the
+        // new car instead of interpolating from the old one's position.
+        if (game::exists(r.veh) && r.model != e.modelKey) deleteTrafficReplica(e.slot);
+        r.present = true;
+        r.lastSeenAt = now;
+        // Shift the sample pair (the first sample seeds both halves).
+        if (r.t1 > 0) {
+            for (int k = 0; k < 3; ++k) r.p0[k] = r.p1[k];
+            r.t0 = r.t1;
+        } else {
+            for (int k = 0; k < 3; ++k) r.p0[k] = e.pos[k];
+            r.t0 = now;
+        }
+        for (int k = 0; k < 3; ++k) r.p1[k] = e.pos[k];
+        r.t1 = now;
+        for (int k = 0; k < 3; ++k) r.vel[k] = e.vel[k];
+        r.heading = e.heading;
+        r.engine = int(e.engineHealth);
+        r.tyre = e.tyreMask;
+        r.window = e.windowMask;
+        if (!game::exists(r.veh) && !r.spawnBusy) spawnTrafficReplica(e.slot, e);
+    }
+}
+
+// Move every live replica towards its sampled target (client, while active).
+void updateTrafficReplicas(double now) {
+    const double delay = std::max(0, g_cfg.interpDelayMs) / 1000.0;
+    const double t = now - delay;
+    for (int slot = 0; slot < netproto::kMaxTrafficVehicles; ++slot) {
+        TrafficReplica& r = g_trafficReplicas[slot];
+        if (!r.present && r.lastSeenAt > 0 && now - r.lastSeenAt > kTrafficSlotGraceSec) {
+            deleteTrafficReplica(slot);  // gone from the host's list for good
+            continue;
+        }
+        if (!game::exists(r.veh) || r.t1 <= 0) continue;
+        float target[3];
+        // Velocity is only trusted inside the extrapolation window; past it
+        // the target freezes and the nudge below uses zero velocity, so a
+        // stale replica parks instead of driving off on its own.
+        const bool stale = (t - r.t1) > kDeadReckonMaxSec;
+        if (r.t0 > 0 && r.t0 < r.t1 && t < r.t1) {
+            const double span = r.t1 - r.t0;
+            float a = span > 0.0001 ? float((t - r.t0) / span) : 1.f;
+            if (a < 0) a = 0;
+            if (a > 1) a = 1;
+            for (int i = 0; i < 3; ++i) target[i] = r.p0[i] + (r.p1[i] - r.p0[i]) * a;
+        } else {
+            double extra = t - r.t1;
+            if (extra < 0) extra = 0;
+            if (extra > kDeadReckonMaxSec) extra = kDeadReckonMaxSec;
+            for (int i = 0; i < 3; ++i)
+                target[i] = r.p1[i] + (stale ? 0.f : r.vel[i]) * float(extra);
+        }
+        const Vector3 vp = game::coords(r.veh);
+        const float curPos[3] = {vp.x, vp.y, vp.z};
+        const float err = dist3(curPos, target);
+        // Heading: keep the replica's current pitch/roll and replace only the
+        // yaw component - rotation z is the heading component in this build
+        // (vehicles.cpp's Flip Upright reads GET_ENTITY_ROTATION and keeps
+        // exactly r.z while levelling the car).
+        Vector3 rot = ENTITY::GET_ENTITY_ROTATION(r.veh, 2);
+        rot.z = r.heading;
+        ENTITY::SET_ENTITY_ROTATION(r.veh, rot, 2, TRUE);
+        if (err > kVehSnapDistanceM) {
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(r.veh, game::vec(target[0], target[1], target[2]),
+                                                FALSE, FALSE, FALSE, -1.0f);
+        } else {
+            const float vx = stale ? 0.f : r.vel[0];
+            const float vy = stale ? 0.f : r.vel[1];
+            const float vz = stale ? 0.f : r.vel[2];
+            ENTITY::SET_ENTITY_VELOCITY(r.veh, game::vec(vx + (target[0] - vp.x) * 4.f,
+                                                         vy + (target[1] - vp.y) * 4.f,
+                                                         vz + (target[2] - vp.z) * 4.f));
+        }
+        // The host's damage state for this car (burst tyres, windows, engine
+        // health) rides along in the list and is applied like the player's.
+        applyVehicleState(r.veh, r.tyre, r.window, r.engine, &r.state);
+    }
+}
+
+// Build and send one traffic list (host, script fiber).
+void sendTrafficList(double now) {
+    if (!g_isHost || !g_cfg.syncTraffic) return;
+    if (now - g_lastTrafficSentAt < kTrafficSendSec) return;
+    if (!g_snapLast.valid) return;
+    Ped me = game::me();
+    if (!game::exists(me)) return;
+    const Vector3 mp = game::coords(me);
+    const float mpArr[3] = {mp.x, mp.y, mp.z};
+    // Bandwidth and sense: shared traffic only matters while the players are
+    // near each other. Past the range the client drops its replicas anyway
+    // (and reads the silence as the sync switching off).
+    if (dist3(mpArr, g_snapLast.s.pos) > kTrafficHostRangeM) return;
+    g_lastTrafficSentAt = now;
+
+    // Candidates: ambient vehicles around me, nearest first (game::nearbyVehicles
+    // already leaves out the vehicle I am in). Excluded on top: the peer's
+    // reproduced vehicle - it is the peer's car, synced by the snapshot path,
+    // not traffic (the reproduced ped's vehicle *is* that car, so one check
+    // covers both).
+    std::vector<Vehicle> cands;
+    for (const Vehicle& v : game::nearbyVehicles(kTrafficRadiusM, kTrafficEnumerateMax)) {
+        if (!game::exists(v)) continue;
+        if (game::exists(g_remoteVeh) && v == g_remoteVeh) continue;
+        cands.push_back(v);
+    }
+    // Reconcile the slot table: slots whose vehicle left the candidate set are
+    // freed; new vehicles take the lowest free slot, nearest first.
+    for (size_t i = 0; i < g_hostTraffic.size();) {
+        bool alive = false;
+        for (const Vehicle& v : cands)
+            if (v == g_hostTraffic[i].veh) { alive = true; break; }
+        if (!alive) g_hostTraffic.erase(g_hostTraffic.begin() + i);
+        else ++i;
+    }
+    for (const Vehicle& v : cands) {
+        if (int(g_hostTraffic.size()) >= netproto::kMaxTrafficVehicles) break;
+        bool have = false;
+        for (const auto& hs : g_hostTraffic)
+            if (hs.veh == v) { have = true; break; }
+        if (have) continue;
+        bool used[netproto::kMaxTrafficVehicles] = {};
+        for (const auto& hs : g_hostTraffic)
+            if (hs.slot >= 0 && hs.slot < netproto::kMaxTrafficVehicles) used[hs.slot] = true;
+        int slot = -1;
+        for (int s = 0; s < netproto::kMaxTrafficVehicles; ++s)
+            if (!used[s]) { slot = s; break; }
+        if (slot < 0) break;
+        HostTrafficSlot hs;
+        hs.veh = v;
+        hs.slot = slot;
+        hs.prevPos = game::coords(v);
+        hs.prevAt = now;
+        g_hostTraffic.push_back(hs);
+    }
+    // Build the packet in slot order, deriving each vehicle's velocity from
+    // its position delta since the previous list (no GET_ENTITY_VELOCITY
+    // exists in this build - the same derivation the snapshot uses).
+    std::vector<HostTrafficSlot*> order;
+    for (auto& hs : g_hostTraffic) order.push_back(&hs);
+    std::sort(order.begin(), order.end(),
+              [](const HostTrafficSlot* a, const HostTrafficSlot* b) { return a->slot < b->slot; });
+    netproto::Traffic t{};
+    int n = 0;
+    for (HostTrafficSlot* hs : order) {
+        const Vector3 p = game::coords(hs->veh);
+        const double dt = now - hs->prevAt;
+        if (dt > 0.05 && dt < 1.0) {
+            hs->vel[0] = float((p.x - hs->prevPos.x) / dt);
+            hs->vel[1] = float((p.y - hs->prevPos.y) / dt);
+            hs->vel[2] = float((p.z - hs->prevPos.z) / dt);
+        }
+        hs->prevPos = p;
+        hs->prevAt = now;
+        netproto::TrafficVehicle& e = t.vehicles[n++];
+        e.slot = uint8_t(hs->slot);
+        e.modelKey = game::modelOf(hs->veh);
+        e.pos[0] = p.x; e.pos[1] = p.y; e.pos[2] = p.z;
+        e.vel[0] = hs->vel[0]; e.vel[1] = hs->vel[1]; e.vel[2] = hs->vel[2];
+        e.heading = game::heading(hs->veh);
+        int vehEngine = 0;
+        scanVehicleDamage(hs->veh, &e.tyreMask, &e.windowMask, &vehEngine);
+        e.engineHealth = int16_t(vehEngine);
+    }
+    t.count = uint8_t(n);
+    net::sendTraffic(t);
+}
+
+// Per-tick driver: the host side sends, the client side receives and applies.
+void updateTrafficSync(double now) {
+    if (g_isHost) {
+        sendTrafficList(now);
+        return;
+    }
+    // Client: take in the newest list first, so the activation logic below
+    // judges by current freshness. Lists are ingested only while the toggle
+    // is on; the arrival time is tracked either way, so turning the toggle on
+    // mid-session activates as soon as the next list lands.
+    netproto::Traffic t;
+    uint32_t tseq = 0;
+    if (net::latestTraffic(&t, &tseq) && tseq != g_lastTrafficSeq) {
+        g_lastTrafficSeq = tseq;
+        g_lastTrafficAt = now;
+        if (g_cfg.syncTraffic) ingestTrafficList(t, now);
+    }
+    // Activation hysteresis: reproduction starts only once the peer is back
+    // within kTrafficResumeRangeM, and ends past kTrafficHostRangeM, when the
+    // toggle goes off, or when the lists stop (which is how the host's own
+    // 150 m cut-off announces itself here).
+    if (g_trafficActive) {
+        if (!g_cfg.syncTraffic || g_dbgPeerDistM > kTrafficHostRangeM ||
+            now - g_lastTrafficAt > kTrafficListFreshSec) {
+            util::log("online: traffic sync off (peer %.0f m, toggle %s, list %.1f s old)",
+                      g_dbgPeerDistM, g_cfg.syncTraffic ? "on" : "off", now - g_lastTrafficAt);
+            clearTrafficReplicas();
+        }
+    } else if (g_cfg.syncTraffic && g_dbgPeerDistM <= kTrafficResumeRangeM &&
+               g_lastTrafficAt > 0 && now - g_lastTrafficAt <= kTrafficListFreshSec) {
+        g_trafficActive = true;
+        util::log("online: traffic sync on (peer %.0f m)", g_dbgPeerDistM);
+    }
+    if (!g_trafficActive) return;
+    // Suppress my own ambient traffic while the host's list is what I see.
+    // The multiplier is per-frame, so the moment the sync deactivates, the
+    // game's own traffic returns on its own. (The base mod's World page sets
+    // the same multiplier from its own setting when that is not on default;
+    // it ticks after this file, so a non-default World traffic setting wins
+    // over the suppression - noted in the 0.4.0 report.)
+    VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.f);
+    updateTrafficReplicas(now);
 }
 
 // ---- sending: build a snapshot of the local player -------------------------------------------
@@ -2404,7 +2760,11 @@ int buildMenu() {
         .toggle("Sync Weather", &g_cfg.syncWeather, "Client only: match the host's weather when you connect, and again whenever the host's weather changes. The host's weather is the authority. On by default.", [] {
             saveCfg();
         })
-        .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Only your characters and your vehicles are synced (no NPCs, traffic or missions). To ride in the other player's car, walk up to it and press the usual enter-vehicle control: you are seated in a free passenger seat automatically, and you ride along in their car on their screen too.", [] { return std::string(); });
+        .toggle("Sync Nearby Traffic", &g_cfg.syncTraffic, "Off by default. While both players are near each other (within 150 m), the host sends the ambient vehicles around itself (up to 10 within 100 m, about 7 times a second) and the joining player's game stops spawning its own traffic and shows the host's cars instead, so the same vehicles are in the same places for both of you. Past 150 m apart it switches off and normal traffic returns; it resumes when you are back within 100 m. The host only sends the list while this is on on the host side too, so both players need it on. Saved as sync_traffic in online.ini.", [] {
+            saveCfg();
+            if (!g_cfg.syncTraffic) clearTrafficReplicas();
+        })
+        .info("How it works", "Both PCs run normal larp + ViceHook + Multiplay.asi. One hosts, the other joins by IP. Your characters and your vehicles are synced (no NPCs or missions; ambient traffic only with Sync Nearby Traffic on). To ride in the other player's car, walk up to it and press the usual enter-vehicle control: you are seated in a free passenger seat automatically, and you ride along in their car on their screen too.", [] { return std::string(); });
     return id;
 }
 
@@ -2460,6 +2820,7 @@ void tick(double now) {
         acquireGenericModel(now);
         updateRemoteLifecycle(now);
         applyRemote(now);
+        updateTrafficSync(now);
         updateHitboxProxy(now);
         maintainPvpGroups(now);
         trackRemoteDamage(now);
