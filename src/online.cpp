@@ -62,7 +62,23 @@ constexpr float kFullStopSettleErrM = 0.15f;  // 0.5.1: on entering the full sto
 // walk cycle and the ped went back to sliding around standing upright -
 // below the 5 m snap the position is now never written directly at all.
 constexpr float kFootSnapDistanceM = 5.0f;  // on foot: 3D error above this -> hard snap (was 3.0 up to 0.1.8, which a running peer crossed constantly; the snap itself is NO_OFFSET, see (1))
-constexpr double kTaskReissueSec = 0.4;     // min spacing between go-to task reissues (0.1.0 value)
+// Task continuation (0.5.2): the 0.1.0 reissue rule (re-issue when the target
+// moved 0.4 m on an axis, or every kTaskReissueSec = 0.4 s) re-issued the
+// go-to task several times a second while the peer ran, and every reissue
+// restarted the ped's gait - the field test showed the reproduction running
+// in bursts ("moves, stops, moves, stops"). A running task is now continued
+// instead of re-issued while the ped still has kTaskContinueDistM or more to
+// go to the issued target and the peer's direction of travel has not swung
+// past 30 degrees since the issue; see the issue site in applyRemote() for
+// the full rule, including the stall heuristic that stands in for a task
+// status query (GET_SCRIPT_TASK_STATUS takes a task-type hash whose value
+// nothing in this repository confirms, so it is not guessed).
+constexpr float kTaskContinueDistM = 2.0f;    // 0.5.2: remaining distance to the issued task target at/above which the running task is left alone
+constexpr float kTaskDirChangeCos = 0.86602540f;  // 0.5.2: cos(30 deg): the peer's travel direction swinging further than this since the issue re-issues the task
+constexpr double kTaskStallSec = 0.5;         // 0.5.2: a ped that has not moved kTaskStallMoveM for this long is judged stalled (see the issue site)
+constexpr float kTaskStallMoveM = 0.25f;      // 0.5.2: measured movement (from the ped's own coordinates between ticks) that resets the stall window
+constexpr float kTaskStallPeerMinMps = 1.0f;  // 0.5.2: the stall judgement only applies while the peer moves at least this fast ...
+constexpr float kTaskStallTargetMinM = 1.0f;  // 0.5.2: ... with at least this much distance still to go to the target
 constexpr float kTaskLeadSec = 0.4f;        // 0.1.9: the walk task aims this far ahead of the interpolated target, along the peer's velocity (low-speed / stopped case)
 constexpr float kTaskLeadMaxM = 2.0f;       // 0.1.9: the lead offset is clamped to this length (horizontal) in the low-speed case
 // 0.2.0 lead redesign: with the 0.1.9 lead (at most 2 m) a *moving* peer's ped kept
@@ -157,6 +173,8 @@ struct Settings {
     bool forceGenericModel = false;  // test aid: build the remote ped from a nearby citizen's model instead of the peer's (online.ini force_generic_model); OFF by default
     bool velocityAssist = true;  // Animated mode: SET_ENTITY_VELOCITY helps the walk task track the target (online.ini velocity_assist); ON by default, OFF reproduces 0.2.0 exactly
     bool hitboxProxy = true;  // PvP (0.3.0): an invisible citizen-model ped placed in front of the remote ped carries its damage, so a protagonist-model visual can be fought (online.ini hitbox_proxy); ON by default, and takes priority over Force Generic Ped Model
+    bool visualNoCollision = true;  // A/B test (0.5.2): while the hitbox proxy is the damage path and the peer is on foot, the visual ped's collision is switched off so aim raycasts pass through the protagonist model to the hitbox (online.ini visual_no_collision); ON by default for the field test
+    bool debugShowHitbox = false;  // debug aid (0.5.2): draw the hitbox at alpha 128 instead of its usual alpha 1, to see where it actually stands (online.ini debug_show_hitbox); OFF by default
     bool syncTraffic = false;  // nearby traffic (0.4.0): the client reproduces the host's ambient vehicles and suppresses its own traffic (online.ini sync_traffic); OFF by default. The host sends the lists only while this is on on the host side too
 };
 Settings g_cfg;
@@ -180,6 +198,8 @@ void loadCfg() {
         g_cfg.forceGenericModel = ini.geti("force_generic_model", 0) != 0;
         g_cfg.velocityAssist = ini.geti("velocity_assist", 1) != 0;
         g_cfg.hitboxProxy = ini.geti("hitbox_proxy", 1) != 0;
+        g_cfg.visualNoCollision = ini.geti("visual_no_collision", 1) != 0;
+        g_cfg.debugShowHitbox = ini.geti("debug_show_hitbox", 0) != 0;
         g_cfg.syncTraffic = ini.geti("sync_traffic", 0) != 0;
     }
     if (g_cfg.name.empty()) g_cfg.name = "Player";
@@ -205,6 +225,8 @@ void saveCfg() {
     ini.seti("force_generic_model", g_cfg.forceGenericModel ? 1 : 0);
     ini.seti("velocity_assist", g_cfg.velocityAssist ? 1 : 0);
     ini.seti("hitbox_proxy", g_cfg.hitboxProxy ? 1 : 0);
+    ini.seti("visual_no_collision", g_cfg.visualNoCollision ? 1 : 0);
+    ini.seti("debug_show_hitbox", g_cfg.debugShowHitbox ? 1 : 0);
     ini.seti("sync_traffic", g_cfg.syncTraffic ? 1 : 0);
     ini.save(iniPath(), "# Multiplay online settings (written by the menu; safe to edit)\n");
 }
@@ -311,6 +333,9 @@ double g_hitboxNextTryAt = 0;  // a spawn attempt (failed or not) is retried at 
 int g_hitboxLastHp = -1;       // HP of the hitbox as last tracked (buffer mode); -1 = not tracking
 float g_hitboxDirX = 0, g_hitboxDirY = 0;  // 0.5.1: last valid placement direction (visual -> local player, unit XY); kept while the two stand on the same spot, where no direction can be computed
 bool g_hitboxDirValid = false;
+int g_hitboxAlphaApplied = -1;  // 0.5.2: the alpha last written to the hitbox (1 normally, 128 while Debug: Show Hitbox is on); -1 = nothing written yet, so the toggle only writes on change
+bool g_visualCollisionOff = false;  // Visual No Collision (0.5.2): SET_ENTITY_COLLISION(FALSE) is currently applied to the visual ped ...
+Ped g_visualCollisionPed{};         // ... namely this one (a rebuilt ped is a different ped and spawns with collision on, so the bookkeeping restarts)
 // Passenger sync (0.2.0). Driver side: the peer is riding in *my* vehicle and the
 // reproduced ped is seated in it (g_remoteRideSeat is the seat it sits in).
 bool g_remoteRidingMine = false;
@@ -326,6 +351,10 @@ bool g_blipAttached = false;
 uint32_t g_remoteWeapon = 0;   // last weapon hash applied to the remote ped
 double g_lastTaskAt = 0;       // last Animated-mode walk task issue time (0 = none issued)
 float g_lastTaskX = 0, g_lastTaskY = 0;
+float g_lastTaskDirX = 0, g_lastTaskDirY = 0;  // task continuation (0.5.2): the peer's horizontal travel direction (unit) when the running task was issued
+bool g_lastTaskDirValid = false;               // task continuation (0.5.2): false when the peer was too slow at issue time for a direction to exist (counts as "unchanged")
+float g_taskStallRefX = 0, g_taskStallRefY = 0;  // stall heuristic (0.5.2): the ped position the current stillness window is measured from ...
+double g_taskStallRefAt = 0;                     // ... and when that window started (0 = no window running)
 bool g_remoteStopped = false;  // stop deadzone: tasks were cleared once; do not re-clear every frame
 double g_peerSlowSince = 0;    // full stop (0.5.1): when the peer's speed was first seen below kStopSpeedMps in the current slow streak (0 = the peer is moving)
 bool g_fullStop = false;       // full stop (0.5.1): the peer has been slow for kFullStopHoldSec and the ped was settled once; nothing is issued until the peer moves again
@@ -342,6 +371,16 @@ double g_lastGroupLogAt = 0;        // PvP group upkeep: when the current drift 
 uint32_t g_lastGroupDriftSide = 0, g_lastGroupDriftHome = 0;  // PvP group upkeep: the drift values last logged (0/0 = no drift tracked)
 bool g_lastGroupDriftStuck = false; // PvP group upkeep: the last logged drift did not take the re-apply
 bool g_remoteOutOfRange = false;    // peer is outside spawn range: no ped/vehicle is kept (blip only)
+
+// Forget the running go-to task (task continuation, 0.5.2): the next moving
+// tick issues a fresh one instead of "continuing" a task that was cleared
+// (a stop, an attack window, a snap, a vehicle transition) or that belonged
+// to a ped which no longer exists. Called from every such transition.
+void invalidateTaskIssue() {
+    g_lastTaskAt = 0;
+    g_lastTaskDirValid = false;
+    g_taskStallRefAt = 0;
+}
 
 // RemotePed debug state for the menu's RemotePed row, maintained by the lifecycle,
 // spawnRemotePed() and its worker job.
@@ -598,12 +637,23 @@ void applyVisualDamageMode() {
 // tick: with no hitbox in place it does nothing at all - in particular it does
 // NOT re-apply the visual's damage setup, which would top its HP pool back up
 // and re-baseline the damage tracker.
+// The hitbox's working alpha (0.5.2): 128 while the Debug: Show Hitbox menu
+// toggle is on (half-transparent, so its real position can be eyeballed), and
+// 1 otherwise - invisible to the eye, but not 0: an entity at alpha 0 might
+// drop out of hit detection altogether, which is one of the live suspects
+// for the "lock-on tracks but the peer cannot be shot" field reports (the
+// 0.5.1 offset alone did not clear it). Whether alpha 1 keeps the hitbox
+// hittable where alpha 0 did not is a field-test question, like alpha 0
+// itself was in 0.3.0.
+int hitboxAlpha() { return g_cfg.debugShowHitbox ? 128 : 1; }
+
 void deleteHitbox() {
     Ped p = g_hitbox;
     g_hitbox = Ped{};
     g_hitboxModel = 0;
     g_hitboxLastHp = -1;
     g_hitboxDirValid = false;
+    g_hitboxAlphaApplied = -1;
     if (!game::exists(p)) return;
     // The hitbox is no longer attached (0.5.1), but the detach stays: it is a
     // no-op on an unattached ped and makes sure nothing this build - or an
@@ -640,12 +690,17 @@ void setupHitboxPed(Ped p, Ped visual) {
     ENTITY::SET_ENTITY_COLLISION(p, TRUE, TRUE, TRUE);
     ENTITY::FREEZE_ENTITY_POSITION(p, FALSE);
     engine::ped::clearTasks(h, false);
-    // Invisible but present: alpha 0, and deliberately NOT SET_ENTITY_VISIBLE
-    // (FALSE) - a fully invisible entity is the variant most likely to drop out
-    // of targeting altogether. Whether an alpha-0 ped can still be locked onto
-    // and hit is a field-test question (0.3.0 report); the alpha route is the
-    // one the design calls for, so it is what ships.
-    ENTITY::SET_ENTITY_ALPHA(p, 0, FALSE);
+    // Invisible but present: alpha 1 since 0.5.2 (alpha 0 up to 0.5.1), and
+    // deliberately NOT SET_ENTITY_VISIBLE (FALSE) - a fully invisible entity
+    // is the variant most likely to drop out of targeting altogether. Alpha 0
+    // itself carries the same suspicion (it may drop the ped out of hit
+    // detection), which is why the working alpha is now 1: invisible to the
+    // eye, but not the value most likely to be culled. 128 while the Debug:
+    // Show Hitbox toggle is on. Whether any of these can be locked onto and
+    // hit is a field-test question (0.3.0 report); the alpha route is the one
+    // the design calls for, so it is what ships.
+    ENTITY::SET_ENTITY_ALPHA(p, hitboxAlpha(), FALSE);
+    g_hitboxAlphaApplied = hitboxAlpha();
     // No collision with the visual (two solid bodies on the same spot would
     // push each other apart) or with the local player (an invisible body must
     // never block their movement).
@@ -728,10 +783,13 @@ void spawnHitbox(double now) {
 // damageable citizen body before the untargetable protagonist model behind
 // it. The 0.3.0 attach put the hitbox on the visual's exact coordinates and
 // the ray hit the visual first (field report: lock-on tracked, but the peer
-// could not be shot). The visual's own collision is deliberately left ON:
-// whether SET_ENTITY_COLLISION(visual, FALSE) would drop the visual through
-// the ground or freeze its gait cannot be decided from code, so the offset
-// alone carries this fix (the collision variant stays a field question).
+// could not be shot). 0.5.1 shipped the offset alone, deliberately leaving
+// the visual's collision on (whether SET_ENTITY_COLLISION(visual, FALSE)
+// would drop the visual through the ground or freeze its gait cannot be
+// decided from code); the 0.5.1 field test still could not shoot the peer,
+// so 0.5.2 adds the collision switch as the Visual No Collision A/B toggle
+// (applyVisualCollision(), below) - the ground question stays the field
+// test's to answer.
 // The offset direction is recomputed from the two positions every frame;
 // while the local player stands (nearly) on the visual's spot no direction
 // exists, so the last valid one is kept - and before the first one, the
@@ -790,12 +848,62 @@ void updateHitboxProxy(double now) {
             deleteHitbox();  // respawned below on a later tick
             return;
         }
+        // Debug: Show Hitbox (0.5.2): the alpha follows the toggle, written
+        // only when it changes (the spawn setup wrote the initial value).
+        const int wantAlpha = hitboxAlpha();
+        if (wantAlpha != g_hitboxAlphaApplied) {
+            ENTITY::SET_ENTITY_ALPHA(g_hitbox, wantAlpha, FALSE);
+            g_hitboxAlphaApplied = wantAlpha;
+        }
         placeHitbox();  // 0.5.1: per-frame placement in front of the visual
         return;
     }
     if (!g_genericModelKey) return;  // visual-only until a citizen model is acquired
     if (now < g_hitboxNextTryAt) return;  // last attempt is still fresh (see spawnHitbox)
     spawnHitbox(now);
+}
+
+// Visual No Collision (0.5.2): an A/B test for the "lock-on tracks the peer
+// but they cannot be shot" problem. The 0.5.1 hitbox offset (+0.35 m towards
+// the local player) did not clear it in the field, so the next suspect is the
+// protagonist-model visual itself intercepting the aim raycast / bullets from
+// behind or around the hitbox. While the menu toggle is on, the hitbox proxy
+// is the damage path and the peer is on foot, the visual's collision is
+// switched off - SET_ENTITY_COLLISION with freecam.cpp's argument patterns
+// (off: FALSE, FALSE, FALSE; on: TRUE, TRUE, FALSE - the only call pattern
+// for this native in the repository) - so shots should pass through the
+// visual model and reach the hitbox in front of it. Evaluated every tick
+// from the desired state, so every transition restores it: toggle off, proxy
+// off (or PvP / invincibility making the proxy unwanted), the peer boarding
+// a vehicle or riding in mine, the ped being rebuilt (a fresh ped spawns
+// with collision on - the bookkeeping is keyed to the ped it was applied to,
+// and the delete/spawn paths also reset it) and disconnect (the ped is
+// deleted). The open risk is the one the 0.5.1 report flagged: a
+// collision-less ped might sink through the ground or lose its gait - that
+// is exactly what this A/B is in the field to answer, and the toggle turns
+// it back off.
+void applyVisualCollision() {
+    const bool peerInVeh = g_snapLast.valid &&
+        (g_snapLast.s.flags & (netproto::kFlagInVehicle | netproto::kFlagRidingRemote)) != 0;
+    const bool want = g_cfg.visualNoCollision && hitboxProxyWanted() &&
+                      game::exists(g_remote) && !peerInVeh && !g_remoteInVeh &&
+                      !g_remoteRidingMine;
+    if (g_visualCollisionOff &&
+        (!game::exists(g_remote) || g_remote != g_visualCollisionPed)) {
+        // The ped the collision was switched off on is gone (deleted or
+        // rebuilt): whatever stands there now spawned with collision on.
+        g_visualCollisionOff = false;
+    }
+    if (want && !g_visualCollisionOff) {
+        ENTITY::SET_ENTITY_COLLISION(g_remote, FALSE, FALSE, FALSE);
+        g_visualCollisionOff = true;
+        g_visualCollisionPed = g_remote;
+        util::log("online: visual no collision: applied to the remote ped (Visual No Collision test)");
+    } else if (!want && g_visualCollisionOff) {
+        ENTITY::SET_ENTITY_COLLISION(g_remote, TRUE, TRUE, FALSE);
+        g_visualCollisionOff = false;
+        util::log("online: visual no collision: restored on the remote ped");
+    }
 }
 
 // ---- remote entity lifecycle ---------------------------------------------------------------
@@ -864,7 +972,8 @@ void deleteRemoteEntities(bool keepBlip = false) {
     g_peerSlowSince = 0;
     g_fullStop = false;
     g_directCleared = false;
-    g_lastTaskAt = 0;
+    invalidateTaskIssue();
+    g_visualCollisionOff = false;  // the ped it was applied to is going away (0.5.2)
     g_remoteLastHp = -1;
     g_attackActive = false;
     g_peerMeleeWas = false;
@@ -903,7 +1012,8 @@ void deleteRemotePedOnly() {
     g_peerSlowSince = 0;
     g_fullStop = false;
     g_directCleared = false;
-    g_lastTaskAt = 0;
+    invalidateTaskIssue();
+    g_visualCollisionOff = false;  // the ped it was applied to is going away (0.5.2)
     g_remoteLastHp = -1;
     g_attackActive = false;
     g_peerMeleeWas = false;
@@ -1029,7 +1139,8 @@ void spawnRemotePed(const netproto::Snapshot& s) {
         g_remoteWeapon = 0;
         g_remoteStopped = false;
         g_directCleared = false;
-        g_lastTaskAt = 0;
+        invalidateTaskIssue();
+        g_visualCollisionOff = false;  // a fresh ped spawns with collision on (0.5.2)
         g_remoteRidingMine = false;
         g_remoteRideSeat = -2;
         g_remoteLastHp = -1;  // fresh ped: HP tracking restarts from its full health
@@ -1191,6 +1302,7 @@ void resetSessionState() {
     // Walk-task issue state (the X/Y half was not reset by deleteRemoteEntities).
     g_lastTaskX = 0;
     g_lastTaskY = 0;
+    invalidateTaskIssue();  // the direction / stall halves (0.5.2)
     // Full-stop state (0.5.1): a new session's first slow sample starts a
     // fresh streak, and no ped is born settled.
     g_peerSlowSince = 0;
@@ -2210,6 +2322,7 @@ void applyRemote(double now) {
             g_remoteStopped = false;
             g_peerSlowSince = 0;  // the full stop is an on-foot state (0.5.1)
             g_fullStop = false;
+            invalidateTaskIssue();  // seating cleared the ped's tasks: no task survives the vehicle (0.5.2)
             g_syncState = SyncState::Vehicle;
             // Dead reckoning: target = newest vehPos + vel * (time since it was taken),
             // clamped; then snap or place directly (vehicles get no go-to task). A peer
@@ -2306,6 +2419,7 @@ void applyRemote(double now) {
             }
             engine::ped::clearTasks(h, false);
             g_attackActive = false;
+            invalidateTaskIssue();  // the fight task replaced the go-to task: issue fresh after a fight (0.5.2)
         }
     }
 
@@ -2364,7 +2478,7 @@ void applyRemote(double now) {
             // task takes over.
             ENTITY::SET_ENTITY_VELOCITY(g_remote, game::vec(cur.vel[0], cur.vel[1], cur.vel[2]));
         }
-        g_lastTaskAt = 0;
+        invalidateTaskIssue();  // a snap restarts the task state from scratch (0.5.2)
         g_remoteStopped = false;
         g_peerSlowSince = 0;  // a snap is a desync, not a stop: the full-stop streak restarts (0.5.1)
         g_fullStop = false;
@@ -2418,6 +2532,7 @@ void applyRemote(double now) {
             }
             g_fullStop = true;
             g_remoteStopped = true;  // the entry above did this stop's one task clear
+            invalidateTaskIssue();  // ... and cleared the go-to task with it: leaving the full stop issues a fresh one (0.5.2)
         }
         if (g_fullStop) {
             smoothHeading(h, g_remote, cur.heading);
@@ -2431,6 +2546,7 @@ void applyRemote(double now) {
             // timer runs down.
             if (!g_remoteStopped) {
                 engine::ped::clearTasks(h, false);
+                invalidateTaskIssue();  // the clear above ended the go-to task too (0.5.2)
                 // Velocity Assist (0.2.1): entering the stop also zeroes the
                 // ped's velocity once, alongside the one-time task clear
                 // above, so assist momentum cannot keep a stopped peer
@@ -2459,16 +2575,18 @@ void applyRemote(double now) {
     // full stop's settle above: a single placement at the moment the peer is
     // judged fully stopped, when there is no walk cycle left to protect.)
     // Catching up is left entirely to the task below.
-    // The task call and its reissue rule are 0.1.0's (and the same call coop.cpp
-    // issues for its second player); 0.1.9 changed only what it aims at and how
-    // fast: the target is led ahead of the interpolated position along the
-    // peer's velocity, and the move-state base speed is boosted in proportion
-    // to the horizontal error, so a ped that fell behind hurries back on its
+    // The task call is 0.1.0's (and the same call coop.cpp issues for its
+    // second player); 0.1.9 changed only what it aims at and how fast: the
+    // target is led ahead of the interpolated position along the peer's
+    // velocity, and the move-state base speed is boosted in proportion to
+    // the horizontal error, so a ped that fell behind hurries back on its
     // own feet instead of being warped. 0.2.0 lengthened the lead while the
     // peer is moving (see the lead block below): with the short lead the ped
     // kept arriving at its target, decelerating and falling behind again. The
     // boost is unchanged, so a sprinting peer (base 3.0) reaches the
-    // kTaskSpeedMaxMps cap once the error passes 2.5 m.
+    // kTaskSpeedMaxMps cap once the error passes 2.5 m. The reissue rule is
+    // no longer 0.1.0's: 0.5.2 replaced it with the continuation rule at the
+    // issue site below.
     float taskPos[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
     {
         // Lead design (0.2.0, see the constants block): while the peer is moving,
@@ -2501,15 +2619,78 @@ void applyRemote(double now) {
     float speed = baseSpeed * (1.f + std::min(errH, kFootSnapDistanceM) * kTaskBoostPerMeter);
     if (speed > kTaskSpeedMaxMps) speed = kTaskSpeedMaxMps;
     if (speed < baseSpeed) speed = baseSpeed;
-    // The reissue rule is 0.1.0's, but the comparison target is now the led
-    // task target that was actually issued, not the raw interpolated position.
-    const bool moved = std::fabs(taskPos[0] - g_lastTaskX) > 0.4f || std::fabs(taskPos[1] - g_lastTaskY) > 0.4f;
-    if (moved || now - g_lastTaskAt > kTaskReissueSec) {
+    // Issue rule (0.5.2, replacing 0.1.0's "the led target moved 0.4 m on an
+    // axis, or 0.4 s passed"): the field test showed that rule re-issuing the
+    // task several times a second while the peer ran, and every reissue
+    // restarted the ped's gait, so the reproduction ran in bursts - move,
+    // stop, move, stop. A running task is now CONTINUED while all of these
+    // hold:
+    //   - the ped still has kTaskContinueDistM or more to go to the target
+    //     the running task was issued with (the led target sits metres ahead
+    //     of a moving peer, so this is the normal running case);
+    //   - the peer's direction of travel has not swung by more than 30
+    //     degrees since the issue (directions are the peer's horizontal
+    //     velocity, the issued one recorded below; when either side is too
+    //     slow for a direction to exist, the direction counts as unchanged);
+    //   - the full stop has not engaged - it cannot have: entering it clears
+    //     the tasks and invalidates this issue state (as do the snap, the
+    //     stop deadzone, an attack window, a vehicle transition and a ped
+    //     rebuild), so reaching this code with a live issue state already
+    //     means "not stopped since".
+    // A fresh task is therefore issued only when the ped closes to within
+    // kTaskContinueDistM of its target, the direction swings past 30
+    // degrees, the issue state was invalidated, or the task is judged
+    // stalled:
+    //   The stall judgement is a HEURISTIC, not a task-status query.
+    //   GET_SCRIPT_TASK_STATUS exists in natives.h but takes a task-type
+    //   hash whose value nothing in this repository confirms, and an
+    //   unconfirmed hash is not guessed. Instead the ped's own movement is
+    //   measured from its coordinates between ticks: while the peer moves at
+    //   kTaskStallPeerMinMps or faster with kTaskStallTargetMinM or more
+    //   still to go, a ped that has not moved kTaskStallMoveM within
+    //   kTaskStallSec is judged stalled (its task ended, or never took) and
+    //   the task is re-issued. The window restarts whenever the ped moves
+    //   or a task is issued, so a healthy run never trips it.
+    const float remainX = g_lastTaskX - myPos[0];
+    const float remainY = g_lastTaskY - myPos[1];
+    const float remain = std::sqrt(remainX * remainX + remainY * remainY);
+    bool dirChanged = false;
+    if (g_lastTaskDirValid && peerSpeed > 0.05f) {
+        const float dot = (cur.vel[0] * g_lastTaskDirX + cur.vel[1] * g_lastTaskDirY) / peerSpeed;
+        dirChanged = dot < kTaskDirChangeCos;
+    }
+    bool taskStalled = false;
+    {
+        const float refDx = myPos[0] - g_taskStallRefX;
+        const float refDy = myPos[1] - g_taskStallRefY;
+        if (refDx * refDx + refDy * refDy > kTaskStallMoveM * kTaskStallMoveM) {
+            g_taskStallRefX = myPos[0];  // the ped is moving: the window restarts here
+            g_taskStallRefY = myPos[1];
+            g_taskStallRefAt = now;
+        } else if (g_taskStallRefAt > 0 && now - g_taskStallRefAt >= kTaskStallSec) {
+            taskStalled = g_lastTaskAt > 0 && peerSpeed >= kTaskStallPeerMinMps &&
+                          remain >= kTaskStallTargetMinM;
+            g_taskStallRefX = myPos[0];  // judge again after another window, not every tick
+            g_taskStallRefY = myPos[1];
+            g_taskStallRefAt = now;
+        }
+    }
+    if (g_lastTaskAt <= 0 || remain < kTaskContinueDistM || dirChanged || taskStalled) {
         TASK::TASK_GO_TO_COORD_ANY_MEANS(g_remote, game::vec(taskPos[0], taskPos[1], taskPos[2]),
                                          speed, Entity{}, FALSE, 0, 0.f);
         g_lastTaskAt = now;
         g_lastTaskX = taskPos[0];
         g_lastTaskY = taskPos[1];
+        if (peerSpeed > 0.05f) {
+            g_lastTaskDirX = cur.vel[0] / peerSpeed;
+            g_lastTaskDirY = cur.vel[1] / peerSpeed;
+            g_lastTaskDirValid = true;
+        } else {
+            g_lastTaskDirValid = false;  // too slow for a direction: counts as unchanged later
+        }
+        g_taskStallRefX = myPos[0];
+        g_taskStallRefY = myPos[1];
+        g_taskStallRefAt = now;
     }
     // Velocity Assist (0.2.1, see the constants block): while the peer is moving,
     // the ped's physics velocity is set every frame to the peer's interpolated
@@ -2939,7 +3120,7 @@ int buildMenu() {
         })
         .list("Movement Mode", &g_cfg.moveMode, {"Animated (Task)", "Direct Lerp"}, "Animated (default) walks/runs the other player's character with the game's own gait towards the synced position (the original 0.1.0 task hybrid, restored in 0.1.8); small errors are closed by the walk task itself - a led task target and an error-based speed boost - and it only snaps directly at 5 m or more of drift. Direct Lerp places it on the interpolated position every frame instead (smooth and exact, but it slides with no walking animation). Saved as move_mode in online.ini.", [] {
             saveCfg();
-            g_lastTaskAt = 0;        // force a fresh task issue / placement next tick
+            invalidateTaskIssue();   // force a fresh task issue / placement next tick
             g_remoteStopped = false;
             g_directCleared = false;
         })
@@ -2960,10 +3141,16 @@ int buildMenu() {
             // sure the new mode is what the game actually runs.
             if (game::exists(g_remote)) deleteRemotePedOnly();
         })
-        .toggle("Hitbox Proxy", &g_cfg.hitboxProxy, "On (default): the other player's character keeps their own model for looks, movement and vehicles, but the damage is carried by a second, invisible ped - an ordinary citizen model, made transparent with alpha 0 and placed just in front of their character, towards you - because some models (the protagonists) cannot be targeted or damaged directly. You aim and fight at the invisible citizen body; the damage you deal to it is what gets sent to the other player. The invisible ped exists only while they are on foot. While this is on it takes priority over Force Generic Ped Model below: their character is NOT rebuilt from the citizen model. Saved as hitbox_proxy in online.ini.", [] {
+        .toggle("Hitbox Proxy", &g_cfg.hitboxProxy, "On (default): the other player's character keeps their own model for looks, movement and vehicles, but the damage is carried by a second, invisible ped - an ordinary citizen model, made transparent (alpha 1) and placed just in front of their character, towards you - because some models (the protagonists) cannot be targeted or damaged directly. You aim and fight at the invisible citizen body; the damage you deal to it is what gets sent to the other player. The invisible ped exists only while they are on foot. While this is on it takes priority over Force Generic Ped Model below: their character is NOT rebuilt from the citizen model. Saved as hitbox_proxy in online.ini.", [] {
             saveCfg();
             if (!g_cfg.hitboxProxy) deleteHitbox();  // the visual takes its damage back (buffer mode)
             // Turning it on needs no action here: the next tick spawns and places the hitbox.
+        })
+        .toggle("Visual No Collision", &g_cfg.visualNoCollision, "A/B test for the peer who cannot be shot (on by default for the test): while Hitbox Proxy is on and the other player is on foot, the visible character's collision is switched off, so aim raycasts and bullets should pass through their (protagonist) model and reach the invisible hitbox in front of it. It is restored automatically whenever it does not apply - this off, Hitbox Proxy off, they get into a vehicle, their character is rebuilt, or you disconnect. Field check: with collision off their character might sink through the ground or its walking animation might change; if it does, turn this off and the offset hitbox alone carries the fix. Saved as visual_no_collision in online.ini.", [] {
+            saveCfg();  // applyVisualCollision() picks the change up on the next tick, both ways
+        })
+        .toggle("Debug: Show Hitbox", &g_cfg.debugShowHitbox, "Debug aid for Hitbox Proxy: shows the invisible damage-carrying ped at half opacity (alpha 128) so you can see where it actually stands in front of the other player's character - and whether it is where your shots land. Off (default) it runs at alpha 1: invisible to the eye, but not alpha 0, which might have dropped it out of hit detection altogether. Saved as debug_show_hitbox in online.ini.", [] {
+            saveCfg();  // updateHitboxProxy() applies the new alpha on the next tick
         })
         .toggle("Force Generic Ped Model", &g_cfg.forceGenericModel, "Test aid for the PvP target-lock problem: build the other player's character from an ordinary citizen model picked up from a nearby NPC, instead of the model they actually use. If they become targetable with this on, the lock belongs to their model (e.g. a protagonist model like Jason/Lucia); if nothing changes, the lock is not about the model. Changing this rebuilds the other player's character. Off by default. Has no effect while Hitbox Proxy (above) is on - the proxy takes priority.", [] {
             saveCfg();
@@ -3045,6 +3232,7 @@ void tick(double now) {
         applyRemote(now);
         updateTrafficSync(now);
         updateHitboxProxy(now);
+        applyVisualCollision();  // 0.5.2: desired-state evaluation, restores itself on every transition
         maintainPvpGroups(now);
         trackRemoteDamage(now);
         drawRemoteMarkers();
